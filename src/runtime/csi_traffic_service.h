@@ -44,7 +44,7 @@ struct CsiTrafficServiceConfig {
  * Internal traffic source that makes an access point or peer answer the device.
  *
  * TrafficGeneratorService is the ESP-IDF implementation. Call every method
- * from the owner task.
+ * from the owner task except set_raw_link_ready(false).
  */
 class ICsiTrafficGenerator {
  public:
@@ -58,6 +58,11 @@ class ICsiTrafficGenerator {
   virtual bool start(uint32_t target_addr) = 0;
   /** Signal the sender to stop. loop() releases it; this call does not block. */
   virtual void stop() = 0;
+  /**
+   * Invalidate raw sends from the Wi-Fi event task (false), or allow a new
+   * worker from the owner task (true). Must not block or log.
+   */
+  virtual void set_raw_link_ready(bool) {}
   /**
    * Advance periodic work from the owner task.
    *
@@ -88,9 +93,9 @@ class ICsiTrafficGenerator {
   /** ICMP identifier used by ping traffic, so its replies can be recognized. */
   virtual uint16_t icmp_identifier() const = 0;
   /** Enable or disable matching replies to sent requests. Return false if unsupported. */
-  virtual bool track_replies(bool enabled) { (void)enabled; return false; }
+  virtual bool track_csi_traffic_replies(bool enabled) { (void)enabled; return false; }
   /** Matched replies counted in this sender session, or zero without tracking support. */
-  virtual uint32_t reply_count() const { return 0U; }
+  virtual uint32_t csi_traffic_reply_count() const { return 0U; }
 };
 
 /**
@@ -136,7 +141,7 @@ CsiTrafficServiceConfig to_csi_traffic_config(const RuntimeConfig &config);
  * firmware that captures CSI itself can use it directly.
  *
  * @par Threading
- * Call every method from one owner task, including loop().
+ * Call every method from one owner task, including loop(), except set_raw_link_ready(false).
  */
 class CsiTrafficService {
  public:
@@ -157,6 +162,8 @@ class CsiTrafficService {
   bool start(uint32_t target_addr = 0U);
   /** Stop the generator and the listener. */
   void stop();
+  /** Forward a station transition without reading owner-task state. */
+  void set_raw_link_ready(bool ready) { traffic_generator_.set_raw_link_ready(ready); }
   /** Forward hold_pending_restart() to the generator. */
   void hold_pending_restart(bool hold);
   /** Advance the running source, and let a stopped generator finish its stop. */

@@ -49,10 +49,9 @@ static constexpr uint32_t CSI_ENABLE_SETTLE_MS = 100U;
 // observation lasts one window and never less than this floor.
 static constexpr uint32_t CSI_STARTUP_OBSERVATION_MS = 1000U;
 static constexpr uint32_t CSI_STARTUP_TRAFFIC_IDLE_MS = 1000U;
-// A working receive path reports about one callback per packet exchanged. A
-// path that went silent right after arming can still deliver one stray
-// callback, as S3 does after a reconnect, so only a steady rate counts.
-static constexpr uint64_t CSI_RECEIVE_PATH_PACKETS_PER_CALLBACK = 10U;
+// A receiver that stalls after arming can still deliver a stray frame.
+// Check the callback rate, or the accepted sample rate for verified traffic.
+static constexpr uint64_t CSI_RECEIVE_PATH_PACKETS_PER_SAMPLE = 10U;
 // A brief burst of replies must not trigger recovery on an idle link.
 static constexpr uint32_t CSI_MIN_REPLY_RATE_DIVISOR = 5U;
 static constexpr uint32_t CSI_REFRESH_RETRY_INTERVAL_MS = 500U;
@@ -185,8 +184,8 @@ void EspIdfRuntime::load_persisted_overrides_() {
   uint8_t saved_motion_on_hits = config_.motion_on_hits;
   uint8_t saved_motion_off_hits = config_.motion_off_hits;
   bool has_saved_motion_hits = false;
-  const esp_err_t motion_hits_err =
-      load_runtime_motion_hits(&saved_motion_on_hits, &saved_motion_off_hits, &has_saved_motion_hits);
+  const esp_err_t motion_hits_err = load_runtime_motion_hits(
+      &saved_motion_on_hits, &saved_motion_off_hits, &has_saved_motion_hits, config_.motion_hits_max);
   if (motion_hits_err != ESP_OK) {
     ESPECTRE_LOGW(RUNTIME_TAG, "Failed to load persisted motion hits: %s", esp_err_to_name(motion_hits_err));
   } else if (has_saved_motion_hits) {
@@ -250,6 +249,7 @@ bool EspIdfRuntime::setup() {
   });
   update_live_telemetry_callback_();
 
+  wifi_lifecycle_.set_raw_link_callback([this](bool ready) { csi_traffic_service_.set_raw_link_ready(ready); });
   if (wifi_lifecycle_.register_handlers([this](const esp_netif_ip_info_t &ip_info) {
                                           on_wifi_connected_(ip_info);
                                         },
@@ -488,18 +488,18 @@ bool EspIdfRuntime::set_motion_hits(uint8_t motion_on_hits, uint8_t motion_off_h
   if (operation_state() == RuntimeOperationState::RAW_COLLECTION) {
     return false;
   }
-  if (!motion_hits_valid(motion_on_hits, motion_off_hits)) {
+  if (!motion_hits_valid(motion_on_hits, motion_off_hits, config_.motion_hits_max)) {
     ESPECTRE_LOGW(RUNTIME_TAG,
              "Rejected invalid motion hits on=%u off=%u (range=%u-%u)",
              static_cast<unsigned>(motion_on_hits),
              static_cast<unsigned>(motion_off_hits),
              static_cast<unsigned>(RUNTIME_MOTION_HITS_MIN),
-             static_cast<unsigned>(RUNTIME_MOTION_HITS_MAX));
+             static_cast<unsigned>(config_.motion_hits_max));
     return false;
   }
 
   const esp_err_t persist_err = config_.persist_runtime_overrides
-                                    ? save_runtime_motion_hits(motion_on_hits, motion_off_hits)
+                                    ? save_runtime_motion_hits(motion_on_hits, motion_off_hits, config_.motion_hits_max)
                                     : ESP_OK;
   if (persist_err != ESP_OK) {
     ESPECTRE_LOGW(RUNTIME_TAG, "Failed to persist motion hits: %s", esp_err_to_name(persist_err));
@@ -1047,11 +1047,6 @@ void EspIdfRuntime::check_csi_receive_path_() {
     csi_receive_path_last_attempt_ms_ = now;
     return;
   }
-  if (csi_receive_path_track_replies_ &&
-      csi_pipeline_.accepted_packets_total() != csi_receive_path_accepted_at_start_) {
-    end_csi_receive_path_check_();
-    return;
-  }
   if (traffic != csi_receive_path_traffic_total_) {
     csi_receive_path_traffic_total_ = traffic;
     csi_receive_path_last_traffic_ms_ = now;
@@ -1069,9 +1064,11 @@ void EspIdfRuntime::check_csi_receive_path_() {
   }
   const uint32_t observation = std::max(CSI_STARTUP_OBSERVATION_MS, config_.window_size_ms);
   if (elapsed < observation) return;
-  const uint64_t observed = callbacks - csi_receive_path_callbacks_at_start_;
   const uint64_t exchanged = traffic - csi_receive_path_traffic_at_start_;
-  const bool callbacks_active = observed > 0U && observed * CSI_RECEIVE_PATH_PACKETS_PER_CALLBACK >= exchanged;
+  const auto keeps_pace = [exchanged](uint64_t count) {
+    return count > 0U && count * CSI_RECEIVE_PATH_PACKETS_PER_SAMPLE >= exchanged;
+  };
+  const bool callbacks_active = keeps_pace(callbacks - csi_receive_path_callbacks_at_start_);
   if (csi_receive_path_track_replies_) {
     if (receive_path_losses_() != csi_receive_path_losses_at_start_ ||
         now - csi_receive_path_last_traffic_ms_ >= observation / 2U ||
@@ -1080,8 +1077,12 @@ void EspIdfRuntime::check_csi_receive_path_() {
       csi_receive_path_traffic_seen_ = false;
       return;
     }
-    // An unrelated VHT peer can keep callbacks at full rate while every
-    // ping reply arrives without usable CSI. Give the filter two windows.
+    if (keeps_pace(csi_pipeline_.accepted_packets_total() - csi_receive_path_accepted_at_start_)) {
+      end_csi_receive_path_check_();
+      return;
+    }
+    // An unrelated VHT peer can keep callbacks at full rate while the
+    // selected source supplies too few samples. Give the filter two windows.
     if (callbacks_active && elapsed < 2U * observation) return;
   } else if (callbacks_active) {
     end_csi_receive_path_check_();
@@ -1092,7 +1093,7 @@ void EspIdfRuntime::check_csi_receive_path_() {
     // would otherwise leave sensing calibrating with no report at all.
     const bool missing_samples = csi_receive_path_track_replies_;
     end_csi_receive_path_check_();
-    notify_fault_(missing_samples ? "No CSI accepted under verified traffic after a receive-path refresh"
+    notify_fault_(missing_samples ? "Insufficient CSI accepted under verified traffic after a receive-path refresh"
                                   : "CSI callbacks still missing under active traffic after a receive-path refresh");
     return;
   }
