@@ -10,7 +10,8 @@ ESPectre firmware can be built with the following frameworks and components. The
 | --- | --- | --- | --- |
 | ESP-IDF | ESP32 framework, Wi-Fi, networking, TLS, MQTT, OTA, RTOS integration, and the BLE/NimBLE stack used by Matter | Apache-2.0 with bundled permissive third-party components | Compatible; preserve the build-specific notices |
 | ESP-IDF mDNS component | Direct DNS-SD advertisement and peer-assisted discovery in the C++ frontends and SDK Direct group | Apache-2.0 | Compatible; preserve the build-specific notices |
-| Espressif esp_tinyusb and TinyUSB | Native and ESPHome ESP32-S2 USB CDC console; downloaded through the frontend manifests | Apache-2.0 (Espressif integration) and MIT (TinyUSB) | Compatible; preserve both license texts |
+| ESP-MQTT | MQTT transport for Native and the optional SDK MQTT group, bundled with ESP-IDF 5.5 and resolved separately as `espressif/mqtt` on ESP-IDF 6 | Apache-2.0 | Compatible with both licensing tracks. Preserve the build-specific notices. |
+| TinyUSB | MicroPython USB CDC console on ESP32-S2 | MIT | Compatible; preserve the license text |
 | Improv Wi-Fi SDK for C++ | Shared Improv Serial framing for Native and Matter | Apache-2.0 | Compatible; the Native and Matter frontend manifests pin `improv/improv` from the ESP Component Registry |
 | esp-matter and Matter SDK | Matter frontend | Apache-2.0 | Compatible; preserve `NOTICE`, and do not imply Matter certification or trademark rights |
 | Arduino core for ESP32 | Platform for sketches that use the Arduino library; installed by the Arduino IDE or CLI, not shipped with the library | LGPL-2.1 | Compatible; the firmware distributor must meet the LGPL notice, source, and relinking obligations for the core |
@@ -60,6 +61,8 @@ esbuild is build-time tooling and is not deployed. The npm lockfile also records
 - `zeroconf`, LGPL-2.1-or-later, used by the host CLI for discovery;
 - transitive MPL and LGPL packages installed by ESPHome and analysis tooling; and
 - `paho-mqtt`, available under EPL-2.0 or the permissive Eclipse Distribution License 1.0. ESPectre relies on the EDL option where GPL compatibility is required.
+
+Host-side property tests use `hypothesis` under MPL-2.0.
 
 Redistributors that package the Python environment must reproduce its installed distributions' license files and satisfy their source, relinking, and notice obligations. ESPectre firmware and SDK releases do not redistribute that Python environment.
 
