@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 
 #include "core/base_detector.h"
@@ -179,6 +180,19 @@ void append_json_float_field(std::string *out, const char *key, float value) {
   out->append(text);
 }
 
+void append_json_threshold(std::string *out, float threshold) {
+  // Keep the established six decimals when lossless. Clients can replay this
+  // setting verbatim, so small and adaptive thresholds must round-trip too.
+  char text[48];
+  std::snprintf(text, sizeof(text), "%.6f", static_cast<double>(threshold));
+  if (std::strtof(text, nullptr) != threshold) {
+    std::snprintf(text, sizeof(text), "%.*g", std::numeric_limits<float>::max_digits10,
+                  static_cast<double>(threshold));
+  }
+  append_json_field_prefix(out, "threshold");
+  out->append(text);
+}
+
 void append_json_null_field(std::string *out, const char *key) {
   append_json_field_prefix(out, key);
   out->append("null");
@@ -287,10 +301,11 @@ bool parse_float_value(const std::string &value, float *out) {
     return false;
   }
   char *end_ptr = nullptr;
-  errno = 0;
   const float parsed = std::strtof(value.c_str(), &end_ptr);
-  if (end_ptr == value.c_str() || end_ptr == nullptr || *end_ptr != '\0' || errno == ERANGE ||
-      !std::isfinite(parsed)) {
+  // strtof may report ERANGE for a usable subnormal. For a zero result,
+  // distinguish a literal zero from a nonzero significand lost to underflow.
+  const bool underflow = parsed == 0.0f && value.find_first_of("123456789") < value.find_first_of("eE");
+  if (end_ptr == nullptr || end_ptr == value.c_str() || *end_ptr != '\0' || !std::isfinite(parsed) || underflow) {
     return false;
   }
   *out = parsed;
@@ -905,6 +920,38 @@ std::string espectre_health_payload(const EspectreDeviceConfig &config, bool onl
                 static_cast<unsigned>(timestamp_ms / 1000U),
                 static_cast<unsigned>(timestamp_ms));
   return line;
+}
+
+std::string espectre_sensing_payload(const RuntimeConfig &config, const RuntimeSnapshot &snapshot,
+                                    bool enabled, bool collecting, bool supports_sample_spacing) {
+  std::string out;
+  out.reserve(512U);
+  out += "{\"enabled\":";
+  out += enabled ? "true" : "false";
+  out += ",\"ready\":";
+  out += snapshot.ready_to_publish && !collecting ? "true" : "false";
+  out += ",\"calibrating\":";
+  out += snapshot.calibrating ? "true" : "false";
+  out += ",\"calibration_id\":" + std::to_string(snapshot.calibration_id);
+  append_json_pair(&out, "calibration_reason", calibration_reason_name(snapshot.calibration_reason));
+  append_json_pair(&out, "calibration_result", calibration_result_name(snapshot.calibration_result));
+  append_json_pair(&out, "mode", collecting ? "csi_collection" : "sensing");
+  out += ",\"derived_events_paused\":";
+  out += collecting ? "true" : "false";
+  append_json_pair(&out, "detector", detection_algorithm_name(config.detection_algorithm));
+  append_json_threshold(&out, snapshot.threshold);
+  out += ",\"motion_on_hits\":" + std::to_string(config.motion_on_hits);
+  out += ",\"motion_off_hits\":" + std::to_string(config.motion_off_hits);
+  append_json_pair(&out, "traffic_generator_mode", traffic_generator_mode_name(config.traffic_generator_mode));
+  append_json_pair(&out, "traffic_generator_target_mac", config.traffic_generator_target_mac.c_str());
+  out += ",\"csi_target_pps\":" + std::to_string(config.csi_target_pps);
+  if (supports_sample_spacing) {
+    append_json_pair(&out, "csi_sample_spacing", csi_sample_spacing_name(config.csi_sample_spacing));
+  }
+  out += ",\"csi_traffic_udp_port\":" + std::to_string(config.csi_traffic_udp_port);
+  append_json_pair(&out, "csi_traffic_multicast_group", config.csi_traffic_multicast_group.c_str());
+  out += "}";
+  return out;
 }
 
 std::string espectre_device_payload(const EspectreDeviceConfig &config, const EspectreDeviceInfo &info) {
