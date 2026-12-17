@@ -77,11 +77,15 @@ void ESPectre::report_motion_(bool motion) {
 }
 
 void ESPectre::on_sensing_readiness_changed(const RuntimeSnapshot &snapshot) {
-  // A coverage gap can hold MOTION across both edges. Keep the callback
-  // aligned with motion() even when the detector state never changes.
-  on_motion_state_changed(snapshot);
+  // A motion callback can issue a command that replaces the controller's snapshot.
+  const bool event_ready = snapshot.ready_to_publish;
+  // Reconcile held motion across coverage gaps. A capture stop inside
+  // onMotion() may already have reported idle for a newer snapshot.
+  if (event_ready == ready()) {
+    on_motion_state_changed(snapshot);
+  }
   if (ready_callback_) {
-    ready_callback_(snapshot.ready_to_publish);
+    ready_callback_(event_ready);
   }
 }
 
