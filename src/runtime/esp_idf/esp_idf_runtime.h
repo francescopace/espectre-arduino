@@ -41,6 +41,19 @@ class EspIdfRuntime : public EspIdfRuntimeBase {
   EspIdfRuntime(const RuntimeConfig &config,
                 ICsiTrafficGenerator &traffic_generator,
                 ICsiTrafficIngress &traffic_ingress);
+  // Replacing a controller backend must not reuse an ID a client already
+  // saw. Only carry over the last cycle, never the old detector's live data.
+  EspIdfRuntime(const RuntimeConfig &config,
+                ICsiTrafficGenerator &traffic_generator,
+                ICsiTrafficIngress &traffic_ingress,
+                const RuntimeSnapshot &previous)
+      : EspIdfRuntime(config, traffic_generator, traffic_ingress) {
+    if (previous.calibration_id != 0U) {
+      snapshot_.calibration_id = previous.calibration_id;
+      snapshot_.calibration_reason = previous.calibration_reason;
+      snapshot_.calibration_result = previous.calibration_result;
+    }
+  }
 
   /** Configuration actually applied after persisted overrides are loaded. */
   const RuntimeConfig &effective_config() const { return config_; }
@@ -80,7 +93,7 @@ class EspIdfRuntime : public EspIdfRuntimeBase {
   void on_wifi_connected_(const esp_netif_ip_info_t &ip_info);
   void on_wifi_disconnected_();
   void invalidate_csi_receive_path_refresh_();
-  void maybe_resume_sensing_after_wifi_reconfigure_();
+  void resume_sensing_if_armed_(bool after_refresh = false);
   void check_csi_receive_path_();
   void finish_csi_receive_path_refresh_(esp_err_t result);
   void refresh_wifi_association_from_csi_();
@@ -88,13 +101,19 @@ class EspIdfRuntime : public EspIdfRuntimeBase {
   void finish_pending_sensing_start_();
   void request_csi_receive_path_check_(bool after_refresh);
   void arm_csi_receive_path_check_();
+  void end_csi_receive_path_check_();
+  bool verify_vht_reception_() const;
+  uint64_t receive_path_traffic_() const;
+  uint64_t receive_path_losses_() const;
   CsiCaptureProfile sensing_capture_profile_() const;
   void begin_capture_shutdown_(bool notify_listener);
+  void notify_capture_stopped_();
   void stop_sensing_services_();
   enum class DeferredCaptureAction : uint8_t {
     None,
     Disable,
     DisableThenResumeSensing,
+    RetryDisableThenResumeSensing,
     DisableThenRearm,
     ResumeSensing,
     Rearm,
@@ -106,13 +125,14 @@ class EspIdfRuntime : public EspIdfRuntimeBase {
   static bool capture_action_disables_(DeferredCaptureAction action);
   DeferredCaptureAction disable_capture_for_(DeferredCaptureAction action);
   bool traffic_config_can_start_() const;
+  bool traffic_source_pending_() const;
   bool finish_traffic_apply_(bool recalibrate_if_active);
   void service_deferred_capture_action_();
   void on_csi_channel_changed_(uint8_t previous_channel, uint8_t current_channel);
   bool apply_traffic_runtime_config_(bool restart_service, bool recalibrate_if_active);
   void restore_traffic_runtime_config_(const RuntimeConfig &previous_config);
   void recalibrate_for_traffic_change_();
-  bool start_calibration_(bool reset_high_accuracy_threshold = true,
+  bool start_calibration_(CalibrationReason reason, bool reset_high_accuracy_threshold = true,
                           std::unique_ptr<StartupThresholdCalibrator> prepared = nullptr);
   bool handle_threshold_calibration_packet_(const int8_t *csi_data, size_t csi_len,
                                             int8_t rssi_dbm, bool evaluation_due,
@@ -126,8 +146,10 @@ class EspIdfRuntime : public EspIdfRuntimeBase {
                                                      uint32_t packets_in_window,
                                                      bool temporal_reset);
   void finish_threshold_calibration_(bool success);
+  void notify_calibration_finished_(bool success, bool threshold_changed);
   void refresh_csi_local_identity_(uint32_t local_ip_addr);
   void update_sensing_readiness_();
+  void clear_sensing_diagnostics_();
   void log_periodic_status_(uint32_t packets_received);
   void reset_periodic_status_logger_();
   void initialize_runtime_state_();
@@ -158,7 +180,9 @@ class EspIdfRuntime : public EspIdfRuntimeBase {
     TrafficGeneratorMode traffic_generator_mode{};
   } calibrated_setup_{};
   std::atomic<bool> threshold_calibration_active_{false};
-  // Posted from the CSI callback with the outcome, completed from the loop.
+  bool notifying_calibration_cancellation_{false};
+  bool notifying_capture_stop_{false};
+  // Posted while draining CSI frames and completed on the following loop.
   PendingEvent<bool> calibration_finished_event_;
   bool wifi_ready_{false};
   esp_netif_ip_info_t wifi_ip_info_{};
@@ -167,12 +191,16 @@ class EspIdfRuntime : public EspIdfRuntimeBase {
   bool csi_receive_path_check_pending_{false};
   bool csi_receive_path_refresh_in_progress_{false};
   bool csi_receive_path_traffic_seen_{false};
+  bool csi_receive_path_track_replies_{false};
   // The pending check verifies a completed refresh instead of requesting one.
   bool csi_receive_path_after_refresh_{false};
+  uint32_t csi_receive_path_armed_ms_{0U};
   uint32_t csi_receive_path_check_started_ms_{0U};
   uint32_t csi_receive_path_last_traffic_ms_{0U};
   uint32_t csi_receive_path_last_attempt_ms_{0U};
   uint64_t csi_receive_path_callbacks_at_start_{0U};
+  uint64_t csi_receive_path_accepted_at_start_{0U};
+  uint64_t csi_receive_path_losses_at_start_{0U};
   uint64_t csi_receive_path_traffic_at_start_{0U};
   uint64_t csi_receive_path_traffic_total_{0U};
   std::atomic<RuntimeOperationState> operation_state_{RuntimeOperationState::SENSING};

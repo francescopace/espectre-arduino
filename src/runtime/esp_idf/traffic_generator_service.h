@@ -17,7 +17,8 @@
  *
  * Link ESPECTRE_RUNTIME_ESP_IDF_TRAFFIC_SOURCES and its ESP-IDF dependencies.
  * The firmware owns the object and calls stop() before tearing down Wi-Fi.
- * Call lifecycle and control methods from one owner task.
+ * Call lifecycle and control methods from one owner task, except
+ * on_raw_link_state_changed(RawLinkState::BLOCKED).
  *
  * stop() only signals the worker and wakes it from a pacing wait, so it never
  * blocks the owner loop. Keep calling loop() after stop(): it reaps the worker
@@ -44,6 +45,7 @@
 #include "freertos/task.h"
 #include "runtime/csi_traffic_service.h"
 #include "null_data_frame.h"
+#include "sdkconfig.h"
 
 namespace espectre {
 
@@ -113,7 +115,11 @@ size_t build_dns_tcp_query_frame(uint16_t transaction_id,
                                  size_t buffer_len);
 /// @endcond
 
-/** Paced ESP-IDF traffic generator with a firmware-owned lifecycle. */
+/**
+ * Paced ESP-IDF traffic generator with a firmware-owned lifecycle.
+ * Only ESP32-C5 supports reply tracking. Other targets inherit the
+ * ICsiTrafficGenerator defaults and report zero replies.
+ */
 class TrafficGeneratorService final : public ICsiTrafficGenerator {
  public:
   /**
@@ -173,7 +179,17 @@ class TrafficGeneratorService final : public ICsiTrafficGenerator {
   void pause();
   /** Resume sends after pause(). */
   void resume();
-  bool is_paused() const { return paused_.load(std::memory_order_relaxed); }
+  /**
+   * The Wi-Fi event task sends RawLinkState::BLOCKED to suspend the old raw
+   * worker and block new starts. A send past its final pause check can still
+   * reach the driver. After connection, the owner task sends RawLinkState::READY
+   * to allow the next start. Neither READY nor resume() revives the old worker.
+   */
+  void on_raw_link_state_changed(RawLinkState state) override;
+  bool is_paused() const {
+    const uint32_t flags = pause_flags_.load(std::memory_order_relaxed);
+    return (flags & PAUSE_REQUESTED) || (mode_ == TrafficGeneratorMode::WIFI_RAW && (flags & RAW_LINK_LOST));
+  }
 
   /** Rate requested by init(), in packets per second. */
   uint32_t target_rate_pps() const { return target_pps_; }
@@ -183,6 +199,12 @@ class TrafficGeneratorService final : public ICsiTrafficGenerator {
   uint32_t send_success_count() const override {
     return send_success_count_.load(std::memory_order_relaxed);
   }
+#if CONFIG_IDF_TARGET_ESP32C5
+  /** Enable or pause reply tracking on ESP32-C5. */
+  bool track_csi_traffic_replies(bool enabled) override;
+  /** Validated replies since the worker started. Pausing tracking preserves the count. */
+  uint32_t csi_traffic_reply_count() const override;
+#endif
   /** Number of failed sends in the current session. */
   uint32_t send_error_count() const { return send_error_count_.load(std::memory_order_relaxed); }
   /** ICMP identifier used to recognize this generator's ping replies. */
@@ -213,7 +235,10 @@ class TrafficGeneratorService final : public ICsiTrafficGenerator {
   size_t null_data_frame_length_{0U};
   std::atomic<uint32_t> current_rate_pps_{0U};
   std::atomic<bool> running_{false};
-  std::atomic<bool> paused_{false};
+  static constexpr uint32_t PAUSE_REQUESTED = 1U;
+  static constexpr uint32_t RAW_LINK_LOST = 2U;
+  static constexpr uint32_t RAW_START_BLOCKED = 4U;
+  std::atomic<uint32_t> pause_flags_{0U};
   std::atomic<bool> task_exited_{true};
   // Owner-task state: a signalled worker not yet reaped, and a start() that
   // waits for it to exit.
@@ -228,6 +253,12 @@ class TrafficGeneratorService final : public ICsiTrafficGenerator {
   uint32_t restart_target_addr_{0U};
   std::atomic<uint32_t> send_success_count_{0U};
   std::atomic<uint32_t> send_error_count_{0U};
+#if !defined(ESP_PLATFORM) || CONFIG_IDF_TARGET_ESP32C5
+  // Host target variants share one mock class layout.
+  [[maybe_unused]] std::atomic<uint32_t> reply_tracking_epoch_{0U};
+  [[maybe_unused]] std::atomic<uint32_t> reply_count_{0U};
+  [[maybe_unused]] uint16_t last_request_id_{0U};
+#endif
   uint32_t previous_send_success_count_{0U};
   int64_t last_send_progress_us_{0};
   int64_t last_health_check_us_{0};

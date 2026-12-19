@@ -37,6 +37,9 @@
 #include "sta_socket_helpers.h"
 #include "task_scheduling_config.h"
 #include "wifi_tx_rate.h"
+#if CONFIG_IDF_TARGET_ESP32C5
+#include "traffic_reply_tracker.h"
+#endif
 
 namespace espectre {
 
@@ -79,6 +82,8 @@ uint16_t internet_checksum(const void *data, size_t len) {
 
 class TrafficProtocol {
  public:
+  // The DNS transaction ID or ICMP sequence number of the last attempt.
+  uint16_t request_id{0U};
   virtual ~TrafficProtocol() = default;
   virtual const char *name() const = 0;
   virtual bool uses_socket() const { return true; }
@@ -100,7 +105,7 @@ class DnsTcpTrafficProtocol final : public TrafficProtocol {
   ssize_t send_packet(int sock, const sockaddr_in &destination) override {
     (void)destination;
     uint8_t frame[TRAFFIC_DNS_TCP_FRAME_SIZE];
-    const size_t frame_len = build_dns_tcp_query_frame(++transaction_id_, frame, sizeof(frame));
+    const size_t frame_len = build_dns_tcp_query_frame(++request_id, frame, sizeof(frame));
     const ssize_t sent = send(sock, frame, frame_len, MSG_DONTWAIT);
     if (sent >= 0 && static_cast<size_t>(sent) != frame_len) {
       errno = EIO;
@@ -108,9 +113,6 @@ class DnsTcpTrafficProtocol final : public TrafficProtocol {
     }
     return sent;
   }
-
- private:
-  uint16_t transaction_id_{0U};
 };
 
 class DnsUdpTrafficProtocol final : public TrafficProtocol {
@@ -122,7 +124,7 @@ class DnsUdpTrafficProtocol final : public TrafficProtocol {
 
   ssize_t send_packet(int sock, const sockaddr_in &destination) override {
     uint8_t query[TRAFFIC_DNS_QUERY_PAYLOAD_SIZE];
-    const size_t query_len = build_dns_query_payload(++transaction_id_, query, sizeof(query));
+    const size_t query_len = build_dns_query_payload(++request_id, query, sizeof(query));
     return sendto(sock,
                   query,
                   query_len,
@@ -130,9 +132,6 @@ class DnsUdpTrafficProtocol final : public TrafficProtocol {
                   reinterpret_cast<const sockaddr *>(&destination),
                   sizeof(destination));
   }
-
- private:
-  uint16_t transaction_id_{0U};
 };
 
 class IcmpTrafficProtocol final : public TrafficProtocol {
@@ -148,7 +147,7 @@ class IcmpTrafficProtocol final : public TrafficProtocol {
     IcmpEchoHeader packet{};
     packet.type = 8U;
     packet.identifier = htons(identifier_);
-    packet.sequence = htons(++sequence_);
+    packet.sequence = htons(++request_id);
     packet.checksum = htons(internet_checksum(&packet, sizeof(packet)));
     return sendto(sock,
                   &packet,
@@ -160,7 +159,6 @@ class IcmpTrafficProtocol final : public TrafficProtocol {
 
  private:
   uint16_t identifier_{0U};
-  uint16_t sequence_{0U};
 };
 
 class WifiRawTrafficProtocol final : public TrafficProtocol {
@@ -264,14 +262,15 @@ enum class SocketDrainResult {
 
 constexpr uint8_t MAX_DRAINED_PACKETS_PER_SEND = 16U;
 
-SocketDrainResult drain_socket(int sock) {
+template <typename Receive>
+SocketDrainResult drain_socket(Receive receive) {
   uint8_t buffer[128];
   // The raw ICMP socket can receive replies as fast as the generator sends.
   // Bound each drain so a backlog cannot monopolize the single-core C3 (or a
   // frontend loop sharing the same core). Remaining replies are consumed on
   // the next paced iteration.
   for (uint8_t drained = 0U; drained < MAX_DRAINED_PACKETS_PER_SEND; ++drained) {
-    const ssize_t received = recv(sock, buffer, sizeof(buffer), MSG_DONTWAIT);
+    const ssize_t received = receive(buffer, sizeof(buffer));
     if (received > 0) {
       continue;
     }
@@ -402,6 +401,22 @@ TrafficGeneratorService::~TrafficGeneratorService() {
   }
 }
 
+#if CONFIG_IDF_TARGET_ESP32C5
+bool TrafficGeneratorService::track_csi_traffic_replies(bool enabled) {
+  // The owner is the only writer. Changing the epoch invalidates outstanding
+  // requests even if tracking is disabled and re-enabled between two sends.
+  const uint32_t epoch = reply_tracking_epoch_.load(std::memory_order_relaxed);
+  if (((epoch & 1U) != 0U) != enabled) {
+    reply_tracking_epoch_.store(epoch + 1U, std::memory_order_relaxed);
+  }
+  return true;
+}
+
+uint32_t TrafficGeneratorService::csi_traffic_reply_count() const {
+  return reply_count_.load(std::memory_order_relaxed);
+}
+#endif
+
 void TrafficGeneratorService::apply_init_() {
   target_addr_ = 0U;
   mode_ = staged_mode_;
@@ -409,7 +424,7 @@ void TrafficGeneratorService::apply_init_() {
   icmp_identifier_ = static_cast<uint16_t>(reinterpret_cast<uintptr_t>(this));
   target_pps_ = staged_target_pps_;
   current_rate_pps_.store(staged_target_pps_, std::memory_order_relaxed);
-  paused_.store(false, std::memory_order_relaxed);
+  resume();
   reset_runtime_state_();
   init_pending_ = false;
 
@@ -466,11 +481,22 @@ bool TrafficGeneratorService::launch_(uint32_t target_addr) {
   target_addr_ = target_addr;
 
   if (mode_ == TrafficGeneratorMode::WIFI_RAW) {
+    // The old worker has exited. Only a validated connection can release
+    // the start gate, including for a launch deferred across stop() or init().
+    const auto defer_if_disconnected = [&]() {
+      if (!(pause_flags_.load() & RAW_START_BLOCKED)) return false;
+      restart_pending_ = true;
+      restart_target_addr_ = target_addr;
+      return true;
+    };
+    if (defer_if_disconnected()) return true;
+    pause_flags_.fetch_and(~RAW_LINK_LOST);
     wifi_ap_record_t ap{};
     uint8_t station_mac[6]{};
     uint8_t peer_mac[6]{};
     if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK ||
         esp_wifi_get_mac(WIFI_IF_STA, station_mac) != ESP_OK) {
+      if (defer_if_disconnected()) return true;
       ESPECTRE_LOGE(TAG, "Associated AP or station MAC is unavailable");
       return false;
     }
@@ -487,7 +513,10 @@ bool TrafficGeneratorService::launch_(uint32_t target_addr) {
       ESPECTRE_LOGE(TAG, "Cannot build raw Null Data for the associated AP");
       return false;
     }
-    if (apply_raw_tx_rate(ap, direct_peer) != ESP_OK) return false;
+    if (defer_if_disconnected()) return true;
+    const esp_err_t rate_err = apply_raw_tx_rate(ap, direct_peer);
+    if (defer_if_disconnected()) return true;
+    if (rate_err != ESP_OK) return false;
     const uint8_t *destination = null_data_frame_ + 4U;
     ESPECTRE_LOGI(TAG, "Raw destination %02x:%02x:%02x:%02x:%02x:%02x (%s)",
                   destination[0], destination[1], destination[2], destination[3],
@@ -575,11 +604,20 @@ void TrafficGeneratorService::loop() {
 }
 
 void TrafficGeneratorService::pause() {
-  paused_.store(true, std::memory_order_relaxed);
+  pause_flags_.fetch_or(PAUSE_REQUESTED, std::memory_order_relaxed);
 }
 
 void TrafficGeneratorService::resume() {
-  paused_.store(false, std::memory_order_relaxed);
+  pause_flags_.fetch_and(~PAUSE_REQUESTED, std::memory_order_relaxed);
+}
+
+void TrafficGeneratorService::on_raw_link_state_changed(RawLinkState state) {
+  // Only the owner and worker can read mode_. Socket workers ignore both bits.
+  if (state == RawLinkState::READY) {
+    pause_flags_.fetch_and(~RAW_START_BLOCKED);
+  } else {
+    pause_flags_.fetch_or(RAW_LINK_LOST | RAW_START_BLOCKED);
+  }
 }
 
 void TrafficGeneratorService::stop() {
@@ -682,7 +720,17 @@ void TrafficGeneratorService::traffic_task_(void *arg) {
   int64_t next_connect_attempt_us = 0;
   constexpr int64_t tcp_reconnect_delay_us = 1000000LL;
 
+#if CONFIG_IDF_TARGET_ESP32C5
+  // Continue the sequence across restarts so delayed ICMP replies cannot
+  // match the first requests from a new worker on the same station.
+  protocol->request_id = generator->last_request_id_;
+  detail::TrafficReplyTracker replies;
+  uint32_t tracking_epoch = 0U;
+#endif
   const auto recreate_socket = [&]() {
+#if CONFIG_IDF_TARGET_ESP32C5
+    replies = {};  // A new connection starts at a DNS frame boundary.
+#endif
     const int previous = generator->sock_.exchange(-1, std::memory_order_acq_rel);
     if (previous >= 0) {
       close(previous);
@@ -697,12 +745,15 @@ void TrafficGeneratorService::traffic_task_(void *arg) {
     return created >= 0;
   };
 
+  const bool raw = generator->mode_ == TrafficGeneratorMode::WIFI_RAW;
+  const auto wait_if_paused = [&]() {
+    if (!generator->is_paused()) return false;
+    next_send_deadline_us = 0;
+    generator->wait_for_stop_(pdMS_TO_TICKS(50));
+    return true;
+  };
   while (generator->running_.load(std::memory_order_relaxed)) {
-    if (generator->paused_.load(std::memory_order_relaxed)) {
-      next_send_deadline_us = 0;
-      generator->wait_for_stop_(pdMS_TO_TICKS(50));
-      continue;
-    }
+    if (!raw && wait_if_paused()) continue;
 
     const int sock = generator->sock_.load(std::memory_order_acquire);
     if (protocol->connection_oriented() && connection_state != TcpConnectionState::CONNECTED) {
@@ -742,8 +793,44 @@ void TrafficGeneratorService::traffic_task_(void *arg) {
                     static_cast<long long>(std::max<int64_t>(late_us, 0) / 1000));
     };
     const int64_t send_path_started_us = esp_timer_get_time();
+#if CONFIG_IDF_TARGET_ESP32C5
+    const uint32_t epoch = generator->reply_tracking_epoch_.load(std::memory_order_relaxed);
+    if (epoch != tracking_epoch) {
+      replies.discard_requests();
+      tracking_epoch = epoch;
+    }
+    const bool tracking = (epoch & 1U) != 0U;
+#endif
+    const auto receive = [&](uint8_t *buffer, size_t capacity) -> ssize_t {
+#if CONFIG_IDF_TARGET_ESP32C5
+      const bool tcp = protocol->connection_oriented();
+      // The TCP stream must remain synchronized across tracking pauses.
+      if (tcp || tracking) {
+        sockaddr_in peer{};
+        socklen_t len = sizeof(peer);
+        const ssize_t n = tcp ? recv(sock, buffer, capacity, MSG_DONTWAIT)
+                              : recvfrom(sock, buffer, capacity, MSG_DONTWAIT,
+                                         reinterpret_cast<sockaddr *>(&peer), &len);
+        if (n <= 0) return n;
+        uint32_t count = 0U;
+        if (tcp) {
+          count = replies.dns_stream(buffer, n);
+        } else if (peer.sin_family == AF_INET) {
+          const uint32_t source = peer.sin_addr.s_addr;
+          count = generator->mode_ == TrafficGeneratorMode::PING
+                      ? replies.echo_reply(buffer, n, source, generator->target_addr_, generator->icmp_identifier_)
+                      : replies.dns_datagram(buffer, n, source, generator->target_addr_, ntohs(peer.sin_port));
+        }
+        if (count && generator->reply_tracking_epoch_.load(std::memory_order_relaxed) == epoch) {
+          generator->reply_count_.fetch_add(count, std::memory_order_relaxed);
+        }
+        return n;
+      }
+#endif
+      return recv(sock, buffer, capacity, MSG_DONTWAIT);
+    };
     const SocketDrainResult drain_result = protocol->uses_socket()
-                                              ? drain_socket(sock) : SocketDrainResult::READY;
+                                              ? drain_socket(receive) : SocketDrainResult::READY;
     if (protocol->connection_oriented() && drain_result != SocketDrainResult::READY) {
       report_send_delay(esp_timer_get_time() - send_path_started_us, 0);
       ESPECTRE_LOGW(TAG, "%s TCP connection closed while draining responses", protocol->name());
@@ -751,7 +838,12 @@ void TrafficGeneratorService::traffic_task_(void *arg) {
       continue;
     }
     const int64_t send_started_us = esp_timer_get_time();
+    // Raw traffic needs no socket work. Check its gate once, just before TX.
+    if (raw && wait_if_paused()) continue;
     const ssize_t sent = protocol->send_packet(sock, destination);
+#if CONFIG_IDF_TARGET_ESP32C5
+    if (tracking) replies.sent(protocol->request_id, sent > 0);
+#endif
     const int64_t send_path_us = esp_timer_get_time() - send_path_started_us;
     const int64_t late_us = next_send_deadline_us != 0 ? send_path_started_us - next_send_deadline_us : 0;
     report_send_delay(send_path_us, late_us);
@@ -805,6 +897,9 @@ void TrafficGeneratorService::traffic_task_(void *arg) {
   }
 
   const int sock = generator->sock_.exchange(-1, std::memory_order_acq_rel);
+#if CONFIG_IDF_TARGET_ESP32C5
+  generator->last_request_id_ = protocol->request_id;
+#endif
   if (sock >= 0) {
     close(sock);
   }
@@ -815,6 +910,9 @@ void TrafficGeneratorService::traffic_task_(void *arg) {
 }
 
 void TrafficGeneratorService::reset_runtime_state_() {
+#if CONFIG_IDF_TARGET_ESP32C5
+  reply_count_.store(0U, std::memory_order_relaxed);
+#endif
   send_success_count_.store(0U, std::memory_order_relaxed);
   send_error_count_.store(0U, std::memory_order_relaxed);
   previous_send_success_count_ = 0U;

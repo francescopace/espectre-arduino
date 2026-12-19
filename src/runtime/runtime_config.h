@@ -144,9 +144,9 @@ struct RuntimeConfig {
   uint64_t device_id{0U};
   /** Detector evaluation cadence in milliseconds. */
   uint32_t evaluation_interval_ms{RUNTIME_EVALUATION_INTERVAL_MS_DEFAULT};
-  /** Consecutive above-threshold evaluations before reporting motion (1..20). */
+  /** Consecutive above-threshold evaluations before reporting motion. */
   uint8_t motion_on_hits{RUNTIME_MOTION_ON_HITS_DEFAULT};
-  /** Consecutive below-threshold evaluations before clearing motion (1..20). */
+  /** Consecutive below-threshold evaluations before clearing motion. */
   uint8_t motion_off_hits{RUNTIME_MOTION_OFF_HITS_DEFAULT};
   /** Enable the low-pass filter on the turbulence stream. Off by default. */
   bool lowpass_enabled{RUNTIME_LOWPASS_ENABLED_DEFAULT};
@@ -181,6 +181,13 @@ struct RuntimeConfig {
    * returns false.
    */
   bool persist_runtime_overrides{false};
+  /**
+   * Inclusive limit for both motion hit counts at setup, on restore, and during live updates.
+   *
+   * Defaults to 20 for compatibility. Set to `RUNTIME_MOTION_HITS_EXTENDED_MAX`
+   * to allow the full 1..255 range, or choose any limit in that range.
+   */
+  uint8_t motion_hits_max{RUNTIME_MOTION_HITS_MAX};
 };
 
 }  // namespace espectre

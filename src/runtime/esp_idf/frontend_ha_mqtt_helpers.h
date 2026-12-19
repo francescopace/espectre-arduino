@@ -40,8 +40,10 @@ struct FrontendHaDiagnosticSensor {
 /**
  * Topics and entity ids for Home Assistant MQTT discovery.
  *
- * build_frontend_ha_mqtt_settings() fills every field from the device
- * configuration; adjust fields before building the discovery messages.
+ * build_frontend_ha_mqtt_settings() leaves the optional protocol topics
+ * empty. Set both sensing_state_topic and command_request_topic to announce
+ * the Sensing switch and manage the Wi-Fi Raw destination entity. With
+ * either topic empty, discovery leaves both entities untouched.
  */
 struct FrontendHaMqttSettings {
   /** Discovery root, from `CONFIG_ESPECTRE_HA_DISCOVERY_PREFIX`. */
@@ -96,6 +98,16 @@ struct FrontendHaMqttSettings {
   std::string device_name;
   /** Device model in the Home Assistant device registry. */
   std::string model;
+  /** Retained protocol state shared by Home Assistant sensing controls. */
+  std::string sensing_state_topic;
+  /** Protocol command request topic used by Home Assistant sensing controls. */
+  std::string command_request_topic;
+  /** With protocol topics set, announce the destination when supported or clear its retained record otherwise. */
+  bool supports_traffic_target_mac{false};
+  /** Whether the configured CSI capture policy permits Wi-Fi Raw traffic. */
+  bool profile_allows_wifi_raw{true};
+  /** Maximum count for both motion hit controls, from RuntimeConfig::motion_hits_max. */
+  uint8_t motion_hits_max{RUNTIME_MOTION_HITS_MAX};
 };
 
 /** One retained discovery message. */

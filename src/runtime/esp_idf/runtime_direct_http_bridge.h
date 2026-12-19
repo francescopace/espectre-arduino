@@ -11,16 +11,19 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 
 #include "runtime/direct_http_service.h"
 #include "direct_wifi_snapshot_esp_idf.h"
 #include "standalone_wifi_service.h"
+#include "runtime/espectre_protocol.h"
 #include "runtime/frontend_command_engine.h"
 #include "runtime/peer_discovery.h"
 #include "raw_csi_session_controller.h"
 #include "runtime/runtime_diagnostics.h"
 #include "runtime/runtime_event_mailbox.h"
+#include "runtime/runtime_sensing_schema.h"
 #include "runtime_frontend_controller.h"
 
 #include <atomic>
@@ -30,6 +33,13 @@
 #define ESPECTRE_DIRECT_HAS_FRONTEND_WIFI_STATUS 1
 
 namespace espectre {
+
+/** Serialize the controller's effective sensing configuration and latest runtime snapshot. */
+inline std::string runtime_sensing_payload(const RuntimeFrontendController &runtime) {
+  return espectre_sensing_payload(runtime.effective_config(), runtime.snapshot(), runtime.services_armed(),
+                                  runtime.operation_state() == RuntimeOperationState::RAW_COLLECTION,
+                                  runtime.capabilities().supports_csi_sample_spacing);
+}
 
 /**
  * What RuntimeDirectHttpBridge reports about the device, and the optional
@@ -81,6 +91,10 @@ struct RuntimeDirectHttpBridgeConfig {
   std::function<void()> wifi_scan_started{};
   /** Read frontend-owned scan results. Return true while the requested scan is in progress. */
   std::function<bool(const std::string &ssid, std::vector<StandaloneWifiAccessPoint> &results)> wifi_scan_results_getter{};
+  /** With setup(), report the desired sensing state during a frontend-managed pause. Defaults to services_armed(). */
+  std::function<bool()> sensing_enabled_getter{};
+  /** With setup(), let the frontend apply the desired sensing state. Defaults to set_services_armed(). */
+  FrontendSensingControlCallback sensing_enabled_setter{};
 };
 
 /**
@@ -117,6 +131,12 @@ struct RuntimeControlSink {
    * start as `busy`.
    */
   bool queued{false};
+  /**
+   * Largest motion hit count the owner accepts. Guest callbacks default to
+   * 20. The bridge advertises the smaller of this and the runtime limit and
+   * rejects larger counts before applying any field of the request.
+   */
+  uint8_t motion_hits_max{RUNTIME_MOTION_HITS_MAX};
 };
 
 /** Apply or clear the ESP-IDF station BSSID pin through a Wi-Fi state-machine restart. */
@@ -214,7 +234,7 @@ class RuntimeDirectHttpBridge {
   RuntimeControlSink runtime_sink_();
   bool owner_applied_(const EspectreCommand &command) const;
   RuntimeCapabilities control_capabilities_() const;
-  EspectreCapabilityProfile capability_profile_() const;
+  EspectreCommandProfile capability_profile_() const;
   std::string device_label_() const;
   DirectWifiSnapshot wifi_snapshot_() const;
   std::string capabilities_payload_() const;
@@ -236,6 +256,12 @@ class RuntimeDirectHttpBridge {
   RawCsiSessionController raw_session_controller_{};
   std::atomic<size_t> event_client_count_{0U};
   bool deferred_requests_enabled_{false};
+  // The resolver drops its completion on IP loss, but HTTP still owns the request.
+  struct PendingPeerRequest {
+    uint64_t token{0U};
+    std::string command_id;
+  };
+  std::optional<PendingPeerRequest> pending_peer_request_;
   // Guest mode: the runtime belongs to another component.
   bool guest_{false};
   // Applies sensing changes: the owner's callbacks for a guest, the runtime setters otherwise.

@@ -77,13 +77,15 @@ void ESPectre::report_motion_(bool motion) {
 }
 
 void ESPectre::on_sensing_readiness_changed(const RuntimeSnapshot &snapshot) {
-  // The runtime resets motion while it is not ready, and that edge is not
-  // published, so close a reported motion before the readiness change.
-  if (!snapshot.ready_to_publish) {
-    report_motion_(false);
+  // A motion callback can issue a command that replaces the controller's snapshot.
+  const bool event_ready = snapshot.ready_to_publish;
+  // Reconcile held motion across coverage gaps. A capture stop inside
+  // onMotion() may already have reported idle for a newer snapshot.
+  if (event_ready == ready()) {
+    on_motion_state_changed(snapshot);
   }
   if (ready_callback_) {
-    ready_callback_(snapshot.ready_to_publish);
+    ready_callback_(event_ready);
   }
 }
 

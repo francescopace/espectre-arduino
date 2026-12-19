@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "runtime_config.h"
 #include "runtime_snapshot.h"
 #include "protocol_json.h"
 
@@ -272,6 +273,30 @@ struct EspectreCapabilityProfile {
   }
 };
 
+/**
+ * Capabilities and validation limits shared by discovery and command parsing.
+ * The original EspectreCapabilityProfile keeps its five public members.
+ */
+struct EspectreCommandProfile : EspectreCapabilityProfile {
+  /** Start with the default capability set and the SDK motion hit limit. */
+  EspectreCommandProfile() = default;
+  /** Keep an existing capability set and apply the SDK motion hit limit. */
+  explicit EspectreCommandProfile(const EspectreCapabilityProfile &capabilities)
+      : EspectreCapabilityProfile(capabilities) {}
+
+  /**
+   * Largest count accepted by the profile-aware parsers and listed in
+   * `limits.motion_hits` when `SET_MOTION_HITS` is advertised. Use the
+   * effective runtime limit, or a smaller limit required by the frontend.
+   */
+  uint8_t motion_hits_max{RUNTIME_MOTION_HITS_MAX};
+
+  /** Resolve an unspecified (zero) limit to the SDK default of 20. */
+  uint8_t motion_hits_limit() const {
+    return motion_hits_max == 0 ? RUNTIME_MOTION_HITS_MAX : motion_hits_max;
+  }
+};
+
 struct RuntimeDiagnosticsSample;
 
 /** Protocol version reported by capabilities and discovery. */
@@ -408,7 +433,7 @@ struct EspectreCommand {
   /** `update_sensing` threshold, on the 0..1 scale. */
   float threshold{0.0f};
   bool has_threshold{false};
-  /** `update_sensing` hit counts, 1..20 each; sent together. */
+  /** `update_sensing` hit counts, sent together within the SDK motion hit range. */
   uint8_t motion_on_hits{0U};
   uint8_t motion_off_hits{0U};
   bool has_motion_hits{false};
@@ -527,6 +552,9 @@ bool espectre_mqtt_configured(const EspectreDeviceConfig &config);
 std::string espectre_topic(const EspectreDeviceConfig &config, const char *suffix);
 /** Availability payload. Publish it retained so late subscribers see it. */
 std::string espectre_health_payload(const EspectreDeviceConfig &config, bool online, uint32_t timestamp_ms);
+/** Build the sensing resource shared by Direct reads, events, and retained MQTT state. */
+std::string espectre_sensing_payload(const RuntimeConfig &config, const RuntimeSnapshot &snapshot,
+                                    bool enabled, bool collecting, bool supports_sample_spacing);
 /** Stable device identity and build description. Publish retained on connect. */
 std::string espectre_device_payload(const EspectreDeviceConfig &config, const EspectreDeviceInfo &info);
 /**
@@ -535,6 +563,10 @@ std::string espectre_device_payload(const EspectreDeviceConfig &config, const Es
 std::string espectre_capabilities_payload(const EspectreDeviceConfig &config,
                                           const EspectreDeviceInfo &info,
                                           const EspectreCapabilityProfile &capabilities);
+/** Build the same catalog using the motion hit limit enforced by the command parsers. */
+std::string espectre_capabilities_payload(const EspectreDeviceConfig &config,
+                                          const EspectreDeviceInfo &info,
+                                          const EspectreCommandProfile &capabilities);
 /**
  * Flag-per-section form of the capability catalog. Prefer the
  * `EspectreCapabilityProfile` overload, which represents readable sections and
@@ -615,6 +647,12 @@ std::string espectre_message_catalog_payload(const EspectreProtocolExtension *ex
 bool parse_espectre_command(const std::string &payload, EspectreCommand *command, std::string *error,
                             const EspectreProtocolExtension *extension = nullptr);
 /**
+ * Parse a flat request using the profile's extension routes and motion hit
+ * limit. The command engine checks method support at dispatch.
+ */
+bool parse_espectre_command_with_profile(const std::string &payload, EspectreCommand *command,
+                                         std::string *error, const EspectreCommandProfile &profile);
+/**
  * Parse an already separated command name plus a JSON parameter object.
  *
  * Frontend adapters use this after separating a canonical flat request into
@@ -628,6 +666,14 @@ bool parse_espectre_command_request(const std::string &command_id,
                                     std::string *error,
                                     const std::string &protocol_version = ESPECTRE_PROTOCOL_VERSION,
                                     const EspectreProtocolExtension *extension = nullptr);
+/** Parse separated request fields with the same rules as parse_espectre_command_with_profile(). */
+bool parse_espectre_command_request_with_profile(const std::string &command_id,
+                                                 const std::string &command_name,
+                                                 const std::string &params_json,
+                                                 EspectreCommand *command,
+                                                 std::string *error,
+                                                 const EspectreCommandProfile &profile,
+                                                 const std::string &protocol_version = ESPECTRE_PROTOCOL_VERSION);
 /**
  * Parse a legacy ASCII `SET_DEVICE_CONFIG:` command.
  *

@@ -18,6 +18,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 
 #include "core/base_detector.h"
@@ -26,6 +27,7 @@
 #include "runtime_diagnostics_protocol.h"
 #include "runtime_sensing_schema.h"
 #include "runtime_config_utils.h"
+#include "runtime_config_validation.h"
 
 namespace espectre {
 
@@ -178,6 +180,19 @@ void append_json_float_field(std::string *out, const char *key, float value) {
   out->append(text);
 }
 
+void append_json_threshold(std::string *out, float threshold) {
+  // Keep the established six decimals when lossless. Clients can replay this
+  // setting verbatim, so small and adaptive thresholds must round-trip too.
+  char text[48];
+  std::snprintf(text, sizeof(text), "%.6f", static_cast<double>(threshold));
+  if (std::strtof(text, nullptr) != threshold) {
+    std::snprintf(text, sizeof(text), "%.*g", std::numeric_limits<float>::max_digits10,
+                  static_cast<double>(threshold));
+  }
+  append_json_field_prefix(out, "threshold");
+  out->append(text);
+}
+
 void append_json_null_field(std::string *out, const char *key) {
   append_json_field_prefix(out, key);
   out->append("null");
@@ -286,10 +301,11 @@ bool parse_float_value(const std::string &value, float *out) {
     return false;
   }
   char *end_ptr = nullptr;
-  errno = 0;
   const float parsed = std::strtof(value.c_str(), &end_ptr);
-  if (end_ptr == value.c_str() || end_ptr == nullptr || *end_ptr != '\0' || errno == ERANGE ||
-      !std::isfinite(parsed)) {
+  // strtof may report ERANGE for a usable subnormal. For a zero result,
+  // distinguish a literal zero from a nonzero significand lost to underflow.
+  const bool underflow = parsed == 0.0f && value.find_first_of("123456789") < value.find_first_of("eE");
+  if (end_ptr == nullptr || end_ptr == value.c_str() || *end_ptr != '\0' || !std::isfinite(parsed) || underflow) {
     return false;
   }
   *out = parsed;
@@ -507,8 +523,9 @@ bool bssid_string_accepted(const std::string &value) {
   return true;
 }
 
-bool validate_sdk_command_parameters(const std::vector<JsonObjectField> &fields,
-                                     EspectreCommand *command, std::string *error) {
+bool validate_sdk_command_parameters_with_limit(const std::vector<JsonObjectField> &fields,
+                                                EspectreCommand *command, std::string *error,
+                                                uint8_t motion_hits_max) {
   EspectreCommand parsed = *command;
   const auto reject = [&](const char *message) {
     if (error != nullptr) *error = message;
@@ -593,9 +610,11 @@ bool validate_sdk_command_parameters(const std::vector<JsonObjectField> &fields,
       if (!number_field("motion_on_hits", &on_token) || !number_field("motion_off_hits", &off_token) ||
           !parse_uint8_value(on_token, &parsed.motion_on_hits) ||
           !parse_uint8_value(off_token, &parsed.motion_off_hits) ||
-          parsed.motion_on_hits < RUNTIME_MOTION_HITS_MIN || parsed.motion_on_hits > RUNTIME_MOTION_HITS_MAX ||
-          parsed.motion_off_hits < RUNTIME_MOTION_HITS_MIN || parsed.motion_off_hits > RUNTIME_MOTION_HITS_MAX) {
-        return reject("invalid motion hits (accepted: motion_on_hits and motion_off_hits in 1-20)");
+          !motion_hits_valid(parsed.motion_on_hits, parsed.motion_off_hits, motion_hits_max)) {
+        const std::string message = "invalid motion hits (accepted: motion_on_hits and motion_off_hits in " +
+                                    std::to_string(RUNTIME_MOTION_HITS_MIN) + "-" +
+                                    std::to_string(motion_hits_max) + ")";
+        return reject(message.c_str());
       }
       parsed.has_motion_hits = true;
     }
@@ -721,11 +740,16 @@ bool validate_sdk_command_parameters(const std::vector<JsonObjectField> &fields,
   return true;
 }
 
+bool validate_sdk_command_parameters(const std::vector<JsonObjectField> &fields,
+                                     EspectreCommand *command, std::string *error) {
+  return validate_sdk_command_parameters_with_limit(fields, command, error, RUNTIME_MOTION_HITS_MAX);
+}
+
 bool parse_command_fields(const std::string &command_id,
                           const std::string &command_name,
                           const std::vector<JsonObjectField> &fields,
                           const std::string &parameters,
-                          const EspectreProtocolExtension *extension,
+                          const EspectreCommandProfile &profile,
                           EspectreCommand *command,
                           std::string *error) {
   if (command == nullptr) {
@@ -741,7 +765,7 @@ bool parse_command_fields(const std::string &command_id,
   }
   // Unknown commands retain the existing unsupported-command dispatch contract.
   EspectreCommandValidator validator = validate_sdk_command_parameters;
-  if (const auto *route = find_extension_route(extension, command_name)) {
+  if (const auto *route = find_extension_route(profile.extension, command_name)) {
     command->extension_parameters = parameters;
     validator = route->validate;
   } else {
@@ -751,6 +775,9 @@ bool parse_command_fields(const std::string &command_id,
         break;
       }
     }
+  }
+  if (validator == validate_sdk_command_parameters) {
+    return validate_sdk_command_parameters_with_limit(fields, command, error, profile.motion_hits_limit());
   }
   return validator(fields, command, error);
 }
@@ -895,6 +922,38 @@ std::string espectre_health_payload(const EspectreDeviceConfig &config, bool onl
   return line;
 }
 
+std::string espectre_sensing_payload(const RuntimeConfig &config, const RuntimeSnapshot &snapshot,
+                                    bool enabled, bool collecting, bool supports_sample_spacing) {
+  std::string out;
+  out.reserve(512U);
+  out += "{\"enabled\":";
+  out += enabled ? "true" : "false";
+  out += ",\"ready\":";
+  out += snapshot.ready_to_publish && !collecting ? "true" : "false";
+  out += ",\"calibrating\":";
+  out += snapshot.calibrating ? "true" : "false";
+  out += ",\"calibration_id\":" + std::to_string(snapshot.calibration_id);
+  append_json_pair(&out, "calibration_reason", calibration_reason_name(snapshot.calibration_reason));
+  append_json_pair(&out, "calibration_result", calibration_result_name(snapshot.calibration_result));
+  append_json_pair(&out, "mode", collecting ? "csi_collection" : "sensing");
+  out += ",\"derived_events_paused\":";
+  out += collecting ? "true" : "false";
+  append_json_pair(&out, "detector", detection_algorithm_name(config.detection_algorithm));
+  append_json_threshold(&out, snapshot.threshold);
+  out += ",\"motion_on_hits\":" + std::to_string(config.motion_on_hits);
+  out += ",\"motion_off_hits\":" + std::to_string(config.motion_off_hits);
+  append_json_pair(&out, "traffic_generator_mode", traffic_generator_mode_name(config.traffic_generator_mode));
+  append_json_pair(&out, "traffic_generator_target_mac", config.traffic_generator_target_mac.c_str());
+  out += ",\"csi_target_pps\":" + std::to_string(config.csi_target_pps);
+  if (supports_sample_spacing) {
+    append_json_pair(&out, "csi_sample_spacing", csi_sample_spacing_name(config.csi_sample_spacing));
+  }
+  out += ",\"csi_traffic_udp_port\":" + std::to_string(config.csi_traffic_udp_port);
+  append_json_pair(&out, "csi_traffic_multicast_group", config.csi_traffic_multicast_group.c_str());
+  out += "}";
+  return out;
+}
+
 std::string espectre_device_payload(const EspectreDeviceConfig &config, const EspectreDeviceInfo &info) {
   const std::string device_id = espectre_effective_device_id(config);
   const std::string device_name = espectre_device_name(espectre_effective_device_id_u64(config),
@@ -922,6 +981,12 @@ std::string espectre_device_payload(const EspectreDeviceConfig &config, const Es
 std::string espectre_capabilities_payload(const EspectreDeviceConfig &config,
                                           const EspectreDeviceInfo &info,
                                           const EspectreCapabilityProfile &capabilities) {
+  return espectre_capabilities_payload(config, info, EspectreCommandProfile{capabilities});
+}
+
+std::string espectre_capabilities_payload(const EspectreDeviceConfig &config,
+                                          const EspectreDeviceInfo &info,
+                                          const EspectreCommandProfile &capabilities) {
   (void) config;
   std::string out;
   out.reserve(1536U);
@@ -986,13 +1051,27 @@ std::string espectre_capabilities_payload(const EspectreDeviceConfig &config,
     out += ",\"csi_sample_spacing\":true";
   }
   out += "}";
+  if (capabilities.supports(EspectreDirectMethod::SET_MOTION_HITS)) {
+    const uint8_t max_hits = capabilities.motion_hits_limit();
+    out += ",\"limits\":{\"motion_hits\":{\"min\":";
+    out += std::to_string(static_cast<unsigned>(RUNTIME_MOTION_HITS_MIN));
+    out += ",\"max\":";
+    out += std::to_string(static_cast<unsigned>(max_hits));
+    out += "}}";
+  }
   if (supports_raw_csi) {
     out += ",\"csi\":{\"endpoint\":\"/espectre/v1/csi\","
            "\"transport\":\"http\",\"protocol_version\":";
     out += std::to_string(static_cast<unsigned>(ESPECTRE_RAW_CSI_PROTOCOL_VERSION));
+#if CONFIG_ESPECTRE_RAW_USB_SERIAL_JTAG
+    out += ",\"usb_serial_jtag\":true";
+#endif
     out += ",\"record_version\":8,\"frame_prefix_bytes\":60,"
-           "\"queue_depth\":16,\"batch_records\":4,"
-           "\"traffic_udp_port\":";
+           "\"queue_depth\":";
+    out += std::to_string(ESPECTRE_RAW_CSI_QUEUE_DEPTH);
+    out += ",\"batch_records\":";
+    out += std::to_string(ESPECTRE_RAW_CSI_BATCH_RECORDS);
+    out += ",\"traffic_udp_port\":";
     out += std::to_string(info.csi_traffic_udp_port == 0U ? RUNTIME_CSI_TRAFFIC_UDP_PORT_DEFAULT
                                                           : info.csi_traffic_udp_port);
     out += ",\"traffic_multicast_group\":";
@@ -1228,6 +1307,13 @@ std::string espectre_message_catalog_payload(const EspectreProtocolExtension *ex
 
 bool parse_espectre_command(const std::string &payload, EspectreCommand *command, std::string *error,
                             const EspectreProtocolExtension *extension) {
+  EspectreCommandProfile profile;
+  profile.extension = extension;
+  return parse_espectre_command_with_profile(payload, command, error, profile);
+}
+
+bool parse_espectre_command_with_profile(const std::string &payload, EspectreCommand *command,
+                                         std::string *error, const EspectreCommandProfile &profile) {
   if (command == nullptr) {
     if (error != nullptr) {
       *error = "command output is required";
@@ -1270,7 +1356,7 @@ bool parse_espectre_command(const std::string &payload, EspectreCommand *command
     command->command_id = std::move(command_id);
     return false;
   }
-  return parse_command_fields(command_id, command_field->value, fields, payload, extension, command, error);
+  return parse_command_fields(command_id, command_field->value, fields, payload, profile, command, error);
 }
 
 bool parse_espectre_command_request(const std::string &command_id,
@@ -1280,6 +1366,19 @@ bool parse_espectre_command_request(const std::string &command_id,
                                     std::string *error,
                                     const std::string &protocol_version,
                                     const EspectreProtocolExtension *extension) {
+  EspectreCommandProfile profile;
+  profile.extension = extension;
+  return parse_espectre_command_request_with_profile(command_id, command_name, params_json,
+                                                     command, error, profile, protocol_version);
+}
+
+bool parse_espectre_command_request_with_profile(const std::string &command_id,
+                                                 const std::string &command_name,
+                                                 const std::string &params_json,
+                                                 EspectreCommand *command,
+                                                 std::string *error,
+                                                 const EspectreCommandProfile &profile,
+                                                 const std::string &protocol_version) {
   if (!command_id.empty() && !command_id_accepted(command_id)) {
     if (error != nullptr) {
       *error = "invalid command_id (accepted: non-empty string up to 64 characters)";
@@ -1313,7 +1412,7 @@ bool parse_espectre_command_request(const std::string &command_id,
     }
     return false;
   }
-  return parse_command_fields(command_id, command_name, fields, params_json, extension, command, error);
+  return parse_command_fields(command_id, command_name, fields, params_json, profile, command, error);
 }
 
 

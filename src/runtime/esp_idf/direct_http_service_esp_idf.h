@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <deque>
+#include <list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -114,6 +115,9 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
     RawSessionStoppedCallback stopped_callback{};
     httpd_req *request{nullptr};
     int fd{-1};
+#if CONFIG_ESPECTRE_RAW_USB_SERIAL_JTAG
+    bool usb{false};
+#endif
     bool binary_bound{false};
     uint64_t generation{0U};
     uint64_t opened_at_us{0U};
@@ -123,8 +127,15 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
   };
 
   struct PendingRawOpen {
+#if CONFIG_ESPECTRE_RAW_USB_SERIAL_JTAG
+    bool usb{false};
+#endif
     httpd_req *request{nullptr};
     std::string origin;
+    // Only the owner task records the callback result. Keep it until the
+    // request can be bound or rejected under the service mutex.
+    enum class Result : uint8_t { PENDING, STARTED, REJECTED } result{Result::PENDING};
+    std::string message;
   };
 
   static esp_err_t request_uri_handler_(httpd_req *request);
@@ -146,6 +157,8 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
   bool read_header_(httpd_req *request, const char *name, std::string *value) const;
   bool request_allowed_locked_(uint64_t now_us);
   bool mutation_allowed_locked_(const std::string &method, uint64_t now_us);
+  size_t deferred_count_() const;
+  bool flush_deferred_locked_();
   bool enqueue_event_locked_(EventClient *client, OutboundEvent event);
   void enqueue_completed_response_locked_(PendingRequest request,
                                           std::string response,
@@ -180,9 +193,13 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
   ClientCountCallback client_count_callback_{};
   PendingEvent<size_t> pending_client_count_event_{};
   std::vector<EventClient> event_clients_;
-  size_t pending_event_connections_{0U};
+  // Only the opening handler releases its slot, even on lock timeout or shutdown.
+  std::atomic<size_t> pending_event_connections_{0U};
   std::deque<PendingRequest> inbound_;
-  std::vector<PendingRequest> deferred_;
+  // Keep the response in its original slot until the service mutex is available.
+  // Only swap strings and splice existing nodes under this short critical section.
+  mutable detail::PendingEventLock deferred_lock_{};
+  std::list<CompletedResponse> deferred_;
   std::deque<CompletedResponse> completed_;
   std::deque<ResponseCompletion> response_completions_;
   DirectHttpServiceDiagnostics diagnostics_{};
@@ -200,15 +217,17 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
   [[maybe_unused]] std::atomic<TaskHandle_t> raw_worker_task_{nullptr};
   std::atomic<uint32_t> raw_worker_notifications_active_{0U};
 
-  static constexpr size_t kRawQueueDepth = 16U;
-  static constexpr size_t kRawBatchRecords = 4U;
   static constexpr size_t kRawEncodedFrameMaximumSize =
-      sizeof(RawCsiHttpFramePrefix) + sizeof(RawCsiRecordHeaderV8) + RAW_CSI_MAX_PAYLOAD_BYTES;
+      sizeof(RawCsiHttpFramePrefix) + sizeof(RawCsiRecordHeaderV8) + kRawSlotPayloadBytes;
   std::atomic<bool> raw_session_active_{false};
   std::atomic<uint32_t> raw_producer_active_{0U};
   struct RawBuffers {
-    std::array<RawSampleSlot, kRawQueueDepth> samples{};
-    std::array<uint8_t, kRawBatchRecords * kRawEncodedFrameMaximumSize> send{};
+#if CONFIG_ESPECTRE_RAW_USB_SERIAL_JTAG
+    bool owns_usb_driver{false};
+    int64_t next_control_probe_us{0};
+#endif
+    std::array<RawSampleSlot, ESPECTRE_RAW_CSI_QUEUE_DEPTH> samples{};
+    std::array<uint8_t, ESPECTRE_RAW_CSI_BATCH_RECORDS * kRawEncodedFrameMaximumSize> send{};
   };
   std::unique_ptr<RawBuffers> raw_buffers_;
   std::atomic<uint64_t> raw_sample_head_{0U};

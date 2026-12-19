@@ -40,11 +40,17 @@ struct CsiTrafficServiceConfig {
   std::string target_mac{"auto"};
 };
 
+/** Station state for raw Wi-Fi traffic. */
+enum class RawLinkState : uint8_t {
+  BLOCKED,  ///< Suspend the current raw worker and block new starts.
+  READY,    ///< Allow a new raw worker without resuming the old one.
+};
+
 /**
  * Internal traffic source that makes an access point or peer answer the device.
  *
  * TrafficGeneratorService is the ESP-IDF implementation. Call every method
- * from the owner task.
+ * from the owner task except on_raw_link_state_changed(RawLinkState::BLOCKED).
  */
 class ICsiTrafficGenerator {
  public:
@@ -58,6 +64,12 @@ class ICsiTrafficGenerator {
   virtual bool start(uint32_t target_addr) = 0;
   /** Signal the sender to stop. loop() releases it; this call does not block. */
   virtual void stop() = 0;
+  /**
+   * Both the Wi-Fi event task and the owner task can send RawLinkState::BLOCKED.
+   * Only the owner task sends RawLinkState::READY. Calls can overlap, so
+   * update shared flags atomically and avoid blocking or logging.
+   */
+  virtual void on_raw_link_state_changed(RawLinkState) {}
   /**
    * Advance periodic work from the owner task.
    *
@@ -87,6 +99,10 @@ class ICsiTrafficGenerator {
   virtual uint32_t send_success_count() const = 0;
   /** ICMP identifier used by ping traffic, so its replies can be recognized. */
   virtual uint16_t icmp_identifier() const = 0;
+  /** Enable or disable matching replies to sent requests. Return false if unsupported. */
+  virtual bool track_csi_traffic_replies(bool enabled) { (void)enabled; return false; }
+  /** Matched replies counted in this sender session, or zero without tracking support. */
+  virtual uint32_t csi_traffic_reply_count() const { return 0U; }
 };
 
 /**
@@ -132,7 +148,7 @@ CsiTrafficServiceConfig to_csi_traffic_config(const RuntimeConfig &config);
  * firmware that captures CSI itself can use it directly.
  *
  * @par Threading
- * Call every method from one owner task, including loop().
+ * Call every method from one owner task, including loop(), except set_raw_link_ready(false).
  */
 class CsiTrafficService {
  public:
@@ -153,6 +169,10 @@ class CsiTrafficService {
   bool start(uint32_t target_addr = 0U);
   /** Stop the generator and the listener. */
   void stop();
+  /** Forward a station transition without reading owner-task state. */
+  void set_raw_link_ready(bool ready) {
+    traffic_generator_.on_raw_link_state_changed(ready ? RawLinkState::READY : RawLinkState::BLOCKED);
+  }
   /** Forward hold_pending_restart() to the generator. */
   void hold_pending_restart(bool hold);
   /** Advance the running source, and let a stopped generator finish its stop. */
@@ -179,6 +199,10 @@ class CsiTrafficService {
   uint64_t get_packets_received() const;
   /** Successful internal generator sends; zero in external mode. */
   uint32_t get_generator_packets_total() const;
+  /** Request reply tracking for the current source. External UDP markers are always counted. */
+  bool track_replies(bool enabled);
+  /** Matched internal replies, or accepted UDP markers in external mode. */
+  uint64_t reply_count() const;
   /** ICMP identifier of the internal ping traffic. */
   uint16_t internal_icmp_identifier() const;
   /** Mode set by the last init(). */
