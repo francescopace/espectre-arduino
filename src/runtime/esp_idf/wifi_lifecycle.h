@@ -16,6 +16,7 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include <functional>
+#include <optional>
 
 #include "runtime/pending_queue.h"
 #include "runtime/runtime_config.h"
@@ -164,6 +165,7 @@ class WiFiLifecycleManager {
     uint32_t generation{0U};
     uint8_t reason{0U};
     bool roaming{false};
+    bool associated{false};
   };
 
   void post_event_(const PendingWifiEvent &event);
@@ -172,6 +174,8 @@ class WiFiLifecycleManager {
   PendingQueue<PendingWifiEvent, 8U> pending_events_;
   std::atomic<uint32_t> dropped_events_{0U};
   std::atomic<uint32_t> station_generation_{0U};
+  // Only the default event task reads and writes this while handlers are registered.
+  bool station_associated_{false};
   uint32_t processed_generation_{0U};
   std::atomic<esp_err_t> started_policy_err_{ESP_ERR_INVALID_STATE};
   std::atomic<bool> started_policy_applied_{false};
@@ -199,6 +203,8 @@ class WiFiLifecycleManager {
   // A station flag already saved by the driver may not have been negotiated
   // if the late policy failed before disconnecting. Retain it across retries.
   bool vht_renegotiation_pending_{false};
+  // Only a new association can negotiate the updated VHT capabilities.
+  std::optional<uint32_t> vht_restart_generation_;
   uint64_t late_policy_reconnect_delay_us_{0U};
   uint64_t late_policy_reconnect_due_us_{0U};
   bool ready_{false};

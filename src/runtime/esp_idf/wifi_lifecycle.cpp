@@ -448,6 +448,11 @@ esp_err_t WiFiLifecycleManager::restart_for_late_policy_() {
   if (disconnect_err != ESP_OK && disconnect_err != ESP_ERR_WIFI_NOT_CONNECT) {
     return disconnect_err;
   }
+  if (vht_renegotiation_pending_) {
+    vht_restart_generation_ = station_generation_.load();
+    can_reuse_ip_ = false;
+    retained_ip_pending_ = false;
+  }
   vht_renegotiation_pending_ = false;
   late_policy_reconnect_armed_ = true;
   late_policy_reconnect_delay_us_ = LATE_POLICY_RECONNECT_INITIAL_DELAY_US;
@@ -471,6 +476,7 @@ void WiFiLifecycleManager::schedule_late_policy_reconnect_() {
 }
 
 void WiFiLifecycleManager::disarm_late_policy_reconnect_() {
+  vht_restart_generation_.reset();
   late_policy_reconnect_armed_ = false;
   late_policy_leave_pending_ = false;
   late_policy_reconnect_delay_us_ = 0U;
@@ -672,6 +678,7 @@ void WiFiLifecycleManager::unregister_handlers() {
   }
 
   pending_events_.clear();
+  station_associated_ = false;
   dropped_events_.store(0U, std::memory_order_relaxed);
   processed_generation_ = station_generation_.load();
   raw_link_callback_ = {};
@@ -722,6 +729,14 @@ esp_err_t WiFiLifecycleManager::process_pending_events() {
         callback(event.result);
       }
       continue;
+    }
+    // A VHT restart can precede the first loop turn. Neither an old GOT_IP
+    // nor the restart's own disconnect proves that the station has rejoined.
+    if (event.type == PendingWifiEventType::CONNECTED && vht_restart_generation_) {
+      // Compare in event order, including across generation wrap. A later
+      // roam can retain this IP without sending another GOT_IP.
+      const uint32_t elapsed = event.generation - *vht_restart_generation_;
+      if (!event.associated || elapsed == 0U || elapsed > UINT32_MAX / 2U) continue;
     }
     // IP events already queued when we restart still belong to the old
     // association. A failed connect also leaves them queued across loop turns.
@@ -1008,8 +1023,11 @@ void WiFiLifecycleManager::ip_event_handler_(void* arg, esp_event_base_t event_b
 
   if (manager != nullptr && event_id == IP_EVENT_STA_GOT_IP && event_data != nullptr) {
     const auto *event = static_cast<const ip_event_got_ip_t *>(event_data);
-    manager->post_event_({PendingWifiEventType::CONNECTED, event->ip_info, ESP_OK,
-                          manager->station_generation_.load()});
+    PendingWifiEvent pending{PendingWifiEventType::CONNECTED, event->ip_info, ESP_OK,
+                             manager->station_generation_.load()};
+    // The association event itself may be evicted if the queue fills.
+    pending.associated = manager->station_associated_;
+    manager->post_event_(pending);
   }
 }
 
@@ -1046,7 +1064,8 @@ void WiFiLifecycleManager::wifi_event_handler_(void* arg, esp_event_base_t event
     PendingWifiEvent pending{PendingWifiEventType::DISCONNECTED, {}};
     pending.generation = manager->station_generation_.fetch_add(1U) + 1U;
     if (manager->raw_link_callback_) manager->raw_link_callback_(false);
-    if (event_id == WIFI_EVENT_STA_CONNECTED) {
+    manager->station_associated_ = event_id == WIFI_EVENT_STA_CONNECTED;
+    if (manager->station_associated_) {
       pending.type = PendingWifiEventType::ASSOCIATED;
     } else if (event_id == WIFI_EVENT_STA_STOP) {
       pending.type = PendingWifiEventType::STOPPED;
