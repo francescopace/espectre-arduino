@@ -62,6 +62,7 @@ class EspIdfRuntime : public EspIdfRuntimeBase {
   const RuntimeDiagnosticsSample *get_diagnostics_sample() const override;
 
   bool setup() override;
+  void set_loop_budget(SensingLoopBudget &budget) { csi_pipeline_.set_loop_budget(budget); }
   void shutdown() override;
   void loop() override;
   bool traffic_allows_radio_work() const override;
@@ -102,7 +103,7 @@ class EspIdfRuntime : public EspIdfRuntimeBase {
   void request_csi_receive_path_check_(bool after_refresh);
   void arm_csi_receive_path_check_();
   void end_csi_receive_path_check_();
-  bool verify_vht_reception_() const;
+  bool verify_selected_phy_reception_() const;
   uint64_t receive_path_traffic_() const;
   uint64_t receive_path_losses_() const;
   CsiCaptureProfile sensing_capture_profile_() const;
@@ -156,6 +157,9 @@ class EspIdfRuntime : public EspIdfRuntimeBase {
   void load_persisted_overrides_();
 
   std::unique_ptr<BaseDetector> detector_;
+#if ESPECTRE_RUNTIME_HAS_PRESENCE
+  std::unique_ptr<PresenceDetector> presence_;
+#endif
   uint16_t resolved_window_packets_{DETECTOR_DEFAULT_WINDOW_SIZE};
 
   CsiPipeline csi_pipeline_;

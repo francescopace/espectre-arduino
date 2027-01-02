@@ -21,6 +21,7 @@
 #include "csi_capture_service.h"
 #include "csi_frame_identity.h"
 #include "runtime/evaluation_cadence.h"
+#include "runtime/sensing_loop_budget.h"
 #include "esp_attr.h"
 #include "esp_err.h"
 #include "esp_wifi.h"
@@ -31,6 +32,22 @@
 #include "runtime/runtime_sensing_schema.h"
 #include "core/temporal_csi_sampler.h"
 #include "wifi_csi_interface.h"
+#if CONFIG_ESPECTRE_HT40_PAIRS_2G || CONFIG_ESPECTRE_HT40_PAIRS_5G
+#include <variant>
+#include "ht40_realigner.h"
+#endif
+
+// A runtime bool alone keeps the entire detector linked. A packaged SDK can
+// opt out at build time without changing the defaults of ESP-IDF components.
+#if __has_include("espectre_runtime_options.h")
+#include "espectre_runtime_options.h"
+#endif
+#if CONFIG_IDF_TARGET_ESP32C5 && (!defined(ESPECTRE_RUNTIME_PRESENCE) || ESPECTRE_RUNTIME_PRESENCE)
+#include "core/presence_detector.h"
+#define ESPECTRE_RUNTIME_HAS_PRESENCE 1
+#else
+#define ESPECTRE_RUNTIME_HAS_PRESENCE 0
+#endif
 
 namespace espectre {
 
@@ -119,6 +136,20 @@ class CsiPipeline {
    */
   bool set_threshold(float threshold);
   void set_detector(BaseDetector *detector);
+  // Configure the owner task before attaching its optional presence detector.
+  void set_loop_budget(SensingLoopBudget &budget) { loop_budget_ = &budget; }
+#if ESPECTRE_RUNTIME_HAS_PRESENCE
+  // Optional estimator owned by the runtime. Never touched by the Wi-Fi callback.
+  void set_presence_detector(PresenceDetector *detector) {
+    presence_ = detector;
+    configure_presence_();
+  }
+#endif
+  void reset_presence() {
+#if ESPECTRE_RUNTIME_HAS_PRESENCE
+    if (presence_) presence_->reset();
+#endif
+  }
   void set_evaluation_interval_ms(uint32_t interval_ms) { cadence_.set_interval_ms(interval_ms); }
   bool set_segmentation_window_size_ms(uint32_t window_size_ms) {
     if (!sampler_.configure(sampler_.target_pps(), window_size_ms)) {
@@ -144,7 +175,10 @@ class CsiPipeline {
     return true;
   }
   /** Switch the admission spacing rule for later packets, keeping the window. */
-  void set_csi_sample_spacing(TemporalCsiSpacing spacing) { sampler_.set_spacing(spacing); }
+  void set_csi_sample_spacing(TemporalCsiSpacing spacing) {
+    if (sampler_.spacing() != spacing) reset_presence();
+    sampler_.set_spacing(spacing);
+  }
   TemporalCsiSpacing csi_sample_spacing() const { return sampler_.spacing(); }
   void set_motion_on_hits(uint8_t hits) { motion_on_hits_ = hits > 0 ? hits : 1; }
   void set_motion_off_hits(uint8_t hits) { motion_off_hits_ = hits > 0 ? hits : 1; }
@@ -311,28 +345,40 @@ class CsiPipeline {
   /**
    * Clear detector buffer (for calibration reset)
    */
-  void clear_detector_buffer();
+  void clear_detector_buffer(bool preserve_presence = false);
   void set_traffic_filter(const CsiFrameFilterConfig &config);
   bool take_detection_timing(DetectionTimingStats *stats);
   
  private:
+  using ByteGrid = std::array<int8_t, HT20_CSI_LEN>;
+#if CONFIG_ESPECTRE_HT40_PAIRS_2G || CONFIG_ESPECTRE_HT40_PAIRS_5G
+  using SumGrid = std::array<int16_t, HT20_CSI_LEN>;
+  using DetectorGrid = std::variant<ByteGrid, SumGrid>;
+#else
+  using DetectorGrid = ByteGrid;
+#endif
+
   struct PendingCsiFrame {
     wifi_pkt_rx_ctrl_t rx_ctrl{};
-    std::array<int8_t, HT20_CSI_LEN> csi{};
+    DetectorGrid csi{};
     uint32_t callback_time_us{0U};
     uint16_t len{0U};
     bool reset_detector_before_consume{false};
+#if CONFIG_ESPECTRE_HT40_PAIRS_2G || CONFIG_ESPECTRE_HT40_PAIRS_5G
+    bool has_ht40_smoothing_flag{false};
+#endif
   };
 
   struct PendingCsiCandidate {
-    std::array<int8_t, HT20_CSI_LEN> csi{};
+    DetectorGrid csi{};
     int64_t callback_time_us{0};
     uint32_t timestamp_us{0U};
     uint16_t len{0U};
     int8_t rssi_dbm{INT8_MIN};
+    uint8_t channel{0};
   };
 
-  void process_pending_frame_(const PendingCsiFrame &frame);
+  bool process_next_frame_();
   void drain_pending_frames_();
   bool has_sparse_candidate_() const {
     return sampler_.target_pps() <= 2U && pending_candidate_valid_;
@@ -342,7 +388,7 @@ class CsiPipeline {
     return arrival_us - last_detector_input_us_ < window_us &&
            now_us >= arrival_us && now_us - arrival_us < window_us;
   }
-  void process_admitted_candidate_();
+  void process_admitted_candidate_(int64_t release_us);
   void apply_gap_history_reset_();
   static void capture_packet_callback_(void *context,
                                        const wifi_csi_info_t *data,
@@ -350,7 +396,8 @@ class CsiPipeline {
   static void capture_channel_change_callback_(void *context,
                                                uint8_t previous_channel,
                                                uint8_t current_channel);
-  void clear_detector_state_();
+  void clear_detector_state_(bool preserve_presence = false);
+  void configure_presence_();
   void request_motion_state_callback_(MotionState previous_state, MotionState current_state);
   void dispatch_motion_state_();
   MotionState update_effective_motion_state_(MotionState detector_state);
@@ -358,6 +405,10 @@ class CsiPipeline {
   
   bool enabled_{false};
   BaseDetector* detector_{nullptr};
+#if ESPECTRE_RUNTIME_HAS_PRESENCE
+  PresenceDetector *presence_{nullptr};
+#endif
+  SensingLoopBudget *loop_budget_{nullptr};
   csi_packet_interceptor_t packet_interceptor_{nullptr};
   void *packet_interceptor_context_{nullptr};
   csi_processed_callback_t packet_callback_;
@@ -398,6 +449,13 @@ class CsiPipeline {
   std::mutex raw_packet_lock_;
   std::atomic<raw_csi_packet_callback_t> raw_packet_callback_{nullptr};
   void *raw_packet_context_{nullptr};
+  std::array<uint8_t, 6> raw_ap_bssid_{};
+#if CONFIG_ESPECTRE_HT40_PAIRS_2G || CONFIG_ESPECTRE_HT40_PAIRS_5G
+  // Fixed while capture is enabled, independent of raw session changes.
+  std::array<uint8_t, 6> ht40_ap_bssid_{};
+  uint8_t ht40_channel_{0U};
+  Ht40Realigner ht40_realigner_;
+#endif
   // Notifications are produced while the owning loop evaluates detector state
   // and are consumed after the pending CSI batch has been drained.
   PendingEvent<MotionState, float, float> motion_state_event_;

@@ -23,6 +23,7 @@
 #include <utility>
 
 #include "core/base_detector.h"
+#include "core/presence_detector.h"
 #include "protocol_json.h"
 #include "raw_csi.h"
 #include "runtime_diagnostics_protocol.h"
@@ -66,6 +67,8 @@ constexpr EspectreApiRoute kApiRoutes[] = {
      EspectreDirectMethod::RECALIBRATE, EspectreApiRouteKind::OPERATION, true, validate_sdk_command_parameters},
     {"POST", "/espectre/v1/wifi/scans", "scan_wifi", "scan_wifi",
      EspectreDirectMethod::SCAN_WIFI_ACCESS_POINTS, EspectreApiRouteKind::OPERATION, true, validate_sdk_command_parameters},
+    {"PUT", "/espectre/v1/wifi/band", "set_wifi_band", "set_wifi_band",
+     EspectreDirectMethod::SET_WIFI_BAND, EspectreApiRouteKind::OPERATION, true, validate_sdk_command_parameters},
     {"PUT", "/espectre/v1/wifi/bssid", "set_wifi_bssid", "set_wifi_bssid",
      EspectreDirectMethod::SET_WIFI_BSSID, EspectreApiRouteKind::OPERATION, true, validate_sdk_command_parameters},
     {"DELETE", "/espectre/v1/wifi/bssid", "clear_wifi_bssid", "clear_wifi_bssid",
@@ -87,6 +90,7 @@ constexpr EspectreApiEventDescriptor kApiEvents[] = {
     {"sensing", EspectreEvent::CONFIG, EspectreDirectMethod::CONFIG},
     {"wifi", EspectreEvent::CONFIG, EspectreDirectMethod::WIFI_ACCESS_POINTS},
     {"fault", EspectreEvent::FAULT, EspectreDirectMethod::STATUS},
+    {"presence", EspectreEvent::PRESENCE, EspectreDirectMethod::STATUS},
 };
 
 }  // namespace
@@ -574,6 +578,7 @@ bool validate_sdk_command_parameters_with_limit(const std::vector<JsonObjectFiel
     }
     if (parsed.command == "read_diagnostics") return name == "fields";
     if (parsed.command == "update_device") return name == "label";
+    if (parsed.command == "set_wifi_band") return name == "band_policy";
     if (parsed.command == "set_wifi_bssid") return name == "bssid" || name == "force";
     if (parsed.command == "update_mqtt") {
       return name == "scheme" || name == "host" || name == "port" ||
@@ -674,6 +679,11 @@ bool validate_sdk_command_parameters_with_limit(const std::vector<JsonObjectFiel
       return reject("invalid device label (accepted: a single-line string)");
     }
     parsed.has_device_label = true;
+  } else if (parsed.command == "set_wifi_band") {
+    if (!string_field("band_policy", &parsed.band_policy) ||
+        (parsed.band_policy != "auto" && parsed.band_policy != "2g" && parsed.band_policy != "5g")) {
+      return reject("invalid band_policy (accepted: auto, 2g, or 5g)");
+    }
   } else if (parsed.command == "set_wifi_bssid") {
     if (!string_field("bssid", &parsed.wifi_bssid) || parsed.wifi_bssid.empty() ||
         !bssid_string_accepted(parsed.wifi_bssid)) {
@@ -1052,6 +1062,11 @@ std::string espectre_capabilities_payload(const EspectreDeviceConfig &config,
       capabilities.supports(EspectreDirectMethod::STOP_RAW_STREAM);
   out += "],\"features\":{\"csi\":";
   out += supports_raw_csi ? "true" : "false";
+  if (capabilities.supports(EspectreDirectMethod::SET_WIFI_BAND)) {
+    out += ",\"wifi_band\":true,\"band_rollback\":";
+    out += capabilities.band_rollback_seconds != 0U ? "true" : "false";
+    append_json_uint_field(&out, "band_rollback_seconds", capabilities.band_rollback_seconds);
+  }
   if (capabilities.supports(EspectreDirectMethod::SET_TRAFFIC_GENERATOR_TARGET_MAC)) {
     out += ",\"traffic_generator_target_mac\":true";
   }
@@ -1074,7 +1089,7 @@ std::string espectre_capabilities_payload(const EspectreDeviceConfig &config,
 #if CONFIG_ESPECTRE_RAW_USB_SERIAL_JTAG
     out += ",\"usb_serial_jtag\":true";
 #endif
-    out += ",\"record_version\":8,\"frame_prefix_bytes\":60,"
+    out += ",\"record_version\":8,\"frame_prefix_bytes\":60,\"record_versions\":[8,9],"
            "\"queue_depth\":";
     out += std::to_string(ESPECTRE_RAW_CSI_QUEUE_DEPTH);
     out += ",\"batch_records\":";
@@ -1154,6 +1169,64 @@ std::string espectre_motion_payload(const EspectreDeviceConfig &config,
                 motion_state_name(snapshot.motion_state),
                 json_finite(snapshot.movement_metric));
   return line;
+}
+
+std::string espectre_presence_payload(const RuntimeSnapshot &snapshot, uint32_t timestamp_ms) {
+  std::string out;
+  out.reserve(176U);
+  out += "{\"timestamp_ms\":";
+  out += std::to_string(timestamp_ms);
+  const bool known = snapshot.presence_enabled && snapshot.presence_known;
+  const bool measured = known && snapshot.presence_score_valid;
+  const bool invalid_score = measured && (!std::isfinite(snapshot.presence_score) || snapshot.presence_score < 0.0f);
+  if (known && !invalid_score) {
+    append_json_pair(&out, "state", snapshot.presence ? "ON" : "OFF");
+  } else {
+    append_json_null_field(&out, "state");
+  }
+  if (!measured || invalid_score) {
+    out += ",\"score\":null,\"wave\":null,\"rates\":[]";
+    if (snapshot.presence_enabled && !measured &&
+        snapshot.presence_warmup_s > 0U && snapshot.presence_warmup_s <= PresenceDetector::WINDOW_SECONDS) {
+      append_json_uint_field(&out, "warmup_s", snapshot.presence_warmup_s);
+    }
+    out += '}';
+    return out;
+  }
+
+  // Preserve amplitude scores and filtered samples on round trip.
+  char number[32];
+  const auto append_precise = [&](const char *key, float value) {
+    append_json_field_prefix(&out, key);
+    std::snprintf(number, sizeof(number), "%.*g", std::numeric_limits<float>::max_digits10,
+                  static_cast<double>(value));
+    out += number;
+  };
+  append_precise("score", snapshot.presence_score);
+  const bool wave_valid = snapshot.presence && snapshot.presence_wave_valid &&
+                          std::fabs(snapshot.presence_wave) <= 1.0f;
+  if (wave_valid) {
+    append_json_float_field(&out, "wave", snapshot.presence_wave);
+  } else {
+    append_json_null_field(&out, "wave");
+  }
+  out += ",\"rates\":[";
+  if (snapshot.presence) {
+    bool first = true;
+    for (float rate : snapshot.presence_rates) {
+      if (!(rate >= 8.0f && rate <= 36.0f)) continue;
+      if (!first) out += ',';
+      std::snprintf(number, sizeof(number), "%.6g", static_cast<double>(rate));
+      out += number;
+      first = false;
+    }
+  }
+  out += ']';
+  if (wave_valid && snapshot.presence_wave_filtered_valid && std::fabs(snapshot.presence_wave_filtered) <= 1.0f) {
+    append_precise("wave_filtered", snapshot.presence_wave_filtered);
+  }
+  out += '}';
+  return out;
 }
 
 std::string espectre_diagnostics_payload(const EspectreDeviceConfig &config,

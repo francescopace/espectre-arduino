@@ -1,7 +1,7 @@
 /*
  * ESPectre - Wi-Fi Lifecycle Manager
  *
- * Controls STA lifecycle and HT20 CSI compatibility for sensing runtimes.
+ * Controls STA lifecycle and CSI compatibility for sensing runtimes.
  *
  * Author: Francesco Pace <francesco.pace@gmail.com>
  * SPDX-License-Identifier: GPL-3.0-only
@@ -14,6 +14,7 @@
 #include "network_traffic.h"
 #include "wifi_band_helpers.h"
 #include "wifi_station_policy.h"
+#include "csi_platform_config.h"
 #include "esp_timer.h"
 
 #include <algorithm>
@@ -57,30 +58,45 @@ struct WiFiProtocolPolicyResult {
   WiFiProtocolPolicyPath path{WiFiProtocolPolicyPath::PINNED};
 };
 
-// The sensing contract uses one 20 MHz, 64-bin geometry across bands. The
-// lifecycle permits HT on 2.4 GHz and VHT on 5 GHz while keeping HE disabled.
+// HT40 is opt-in per band and requires 11n without 11ac or 11ax.
 //
 // ESP-IDF exposes 802.11n on 2.4 GHz through the supported b/g/n protocol
 // combination; WIFI_PROTOCOL_11N alone is not a valid station mode on the
 // published ESPectre targets. 802.11b/g do not exist on 5 GHz, where 802.11a is
 // the legacy OFDM floor under 802.11n.
 constexpr uint16_t WIFI_PROTOCOL_CSI_2G = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N;
-constexpr wifi_bandwidth_t WIFI_BANDWIDTH_CSI = WIFI_BW20;
+constexpr wifi_bandwidth_t WIFI_BANDWIDTH_CSI = HT40_PAIRS_2G_ENABLED ? WIFI_BW40 : WIFI_BW20;
 #if ESPECTRE_WIFI_DUAL_BAND
 constexpr uint16_t WIFI_PROTOCOL_CSI_5G =
-    WIFI_PROTOCOL_11A | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_11AC;
+    WIFI_PROTOCOL_11A | WIFI_PROTOCOL_11N | (HT40_PAIRS_5G_ENABLED ? 0 : WIFI_PROTOCOL_11AC);
+constexpr wifi_bandwidth_t WIFI_BANDWIDTH_CSI_5G = HT40_PAIRS_5G_ENABLED ? WIFI_BW40 : WIFI_BW20;
 #endif
+
+constexpr wifi_bandwidth_t pinned_bandwidth_(WifiBandPolicy policy) {
+#if ESPECTRE_WIFI_DUAL_BAND
+  if (policy == WifiBandPolicy::BAND_5G) return WIFI_BANDWIDTH_CSI_5G;
+#else
+  (void) policy;
+#endif
+  return WIFI_BANDWIDTH_CSI;
+}
 
 const char *wifi_csi_policy_target_(WifiBandPolicy policy) {
   switch (policy) {
 #if ESPECTRE_WIFI_DUAL_BAND
     case WifiBandPolicy::BAND_5G:
+      if (HT40_PAIRS_5G_ENABLED) return "5 GHz HT40 11a/n";
       return "5 GHz VHT20 11a/n/ac (11ax disabled)";
     case WifiBandPolicy::AUTO:
+      if (HT40_PAIRS_2G_ENABLED) {
+        return HT40_PAIRS_5G_ENABLED ? "HT40 on both bands" : "2.4 GHz HT40 and 5 GHz VHT20";
+      }
+      if (HT40_PAIRS_5G_ENABLED) return "2.4 GHz HT20 and 5 GHz HT40";
       return "20 MHz on both bands (2.4 GHz 11b/g/n, 5 GHz 11a/n/ac; 11ax disabled)";
 #endif
     case WifiBandPolicy::BAND_2G:
     default:
+      if (HT40_PAIRS_2G_ENABLED) return "2.4 GHz HT40 11b/g/n";
       return "2.4 GHz HT20 11b/g/n (802.11ax disabled)";
   }
 }
@@ -192,37 +208,29 @@ esp_err_t set_wifi_bandwidth_for_csi_(WifiBandPolicy policy) {
   if (policy == WifiBandPolicy::AUTO) {
     wifi_bandwidths_t current{};
     if (esp_wifi_get_bandwidths(WIFI_IF_STA, &current) == ESP_OK &&
-        current.ghz_2g == WIFI_BANDWIDTH_CSI && current.ghz_5g == WIFI_BANDWIDTH_CSI) {
+        current.ghz_2g == WIFI_BANDWIDTH_CSI && current.ghz_5g == WIFI_BANDWIDTH_CSI_5G) {
       return ESP_OK;
     }
-    wifi_bandwidths_t bandwidths{WIFI_BANDWIDTH_CSI, WIFI_BANDWIDTH_CSI};
+    wifi_bandwidths_t bandwidths{WIFI_BANDWIDTH_CSI, WIFI_BANDWIDTH_CSI_5G};
     return esp_wifi_set_bandwidths(WIFI_IF_STA, &bandwidths);
   }
 #endif
   wifi_bandwidth_t current_bandwidth = WIFI_BW20;
   if (esp_wifi_get_bandwidth(WIFI_IF_STA, &current_bandwidth) == ESP_OK &&
-      current_bandwidth == WIFI_BANDWIDTH_CSI) {
+      current_bandwidth == pinned_bandwidth_(policy)) {
     return ESP_OK;
   }
-  return esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BANDWIDTH_CSI);
+  return esp_wifi_set_bandwidth(WIFI_IF_STA, pinned_bandwidth_(policy));
 }
 
-#if ESPECTRE_WIFI_DUAL_BAND
+#if ESPECTRE_WIFI_HAS_BEAMFORMEE
 // Run on the owner task. A framework can replace its station settings
 // after STA_START, and Arduino library builds cannot install linker hooks.
-bool update_vht_mu_policy_(bool &renegotiation_pending) {
-  // Never force an existing 2.4 GHz station to rejoin for a VHT capability.
-  uint8_t primary = 0;
-  wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
-  if (esp_wifi_get_channel(&primary, &second) != ESP_OK) return false;
-  if (primary <= WIFI_CHANNEL_2G_MAX) {
-    renegotiation_pending = false;
-    return false;
-  }
+bool update_station_sounding_(bool &renegotiation_pending) {
   bool changed = false;
   const esp_err_t err = station_policy::apply_configured_station(changed);
   if (err != ESP_OK) {
-    ESPECTRE_LOGW(WIFI_LIFECYCLE_TAG, "Could not disable VHT MU feedback: %s", esp_err_to_name(err));
+    ESPECTRE_LOGW(WIFI_LIFECYCLE_TAG, "Could not disable station sounding feedback: %s", esp_err_to_name(err));
     return false;
   }
   renegotiation_pending |= changed;
@@ -243,7 +251,7 @@ bool wifi_csi_policy_is_active_(WifiBandPolicy policy) {
            protocols.ghz_5g == WIFI_PROTOCOL_CSI_5G &&
            esp_wifi_get_bandwidths(WIFI_IF_STA, &bandwidths) == ESP_OK &&
            bandwidths.ghz_2g == WIFI_BANDWIDTH_CSI &&
-           bandwidths.ghz_5g == WIFI_BANDWIDTH_CSI;
+           bandwidths.ghz_5g == WIFI_BANDWIDTH_CSI_5G;
   }
   wifi_band_mode_t band_mode = WIFI_BAND_MODE_AUTO;
   if (esp_wifi_get_band_mode(&band_mode) != ESP_OK ||
@@ -263,7 +271,7 @@ bool wifi_csi_policy_is_active_(WifiBandPolicy policy) {
   return esp_wifi_get_protocol(WIFI_IF_STA, &protocol) == ESP_OK &&
          protocol == requested_protocol &&
          esp_wifi_get_bandwidth(WIFI_IF_STA, &bandwidth) == ESP_OK &&
-         bandwidth == WIFI_BANDWIDTH_CSI;
+         bandwidth == pinned_bandwidth_(policy);
 }
 
 void log_wifi_protocol_state_(const char *log_tag, WifiBandPolicy policy) {
@@ -351,7 +359,7 @@ esp_err_t WiFiLifecycleManager::apply_csi_wifi_policy(WifiBandPolicy band_policy
   }
   ESPECTRE_LOGI(WIFI_LIFECYCLE_TAG, "Wi-Fi CSI protocol policy: path=%s target=%s",
            protocol_policy_path_to_str_(protocol_result.path), wifi_csi_policy_target_(band_policy));
-  // HT20 bandwidth for 64 subcarriers
+  // Configure bandwidth after selecting the radio protocols.
   ret = set_wifi_bandwidth_for_csi_(band_policy);
   if (ret != ESP_OK) {
     ESPECTRE_LOGW(WIFI_LIFECYCLE_TAG, "Failed to set bandwidth: %s", esp_err_to_name(ret));
@@ -427,10 +435,10 @@ esp_err_t WiFiLifecycleManager::apply_missed_started_policy_(bool &station_resta
   // New capabilities only take effect on a fresh association. Check them
   // before making any other radio changes that could drop the link.
   const bool radio_restart_required = !wifi_csi_policy_is_active_(band_policy_);
-#if ESPECTRE_WIFI_DUAL_BAND
-  const bool vht_restart = update_vht_mu_policy_(vht_renegotiation_pending_);
+#if ESPECTRE_WIFI_HAS_BEAMFORMEE
+  const bool sounding_restart = update_station_sounding_(sounding_renegotiation_pending_);
 #else
-  constexpr bool vht_restart = false;
+  constexpr bool sounding_restart = false;
 #endif
   const esp_err_t late_err = apply_started_csi_policy(band_policy_);
   started_policy_attempted_.store(true, std::memory_order_relaxed);
@@ -439,9 +447,9 @@ esp_err_t WiFiLifecycleManager::apply_missed_started_policy_(bool &station_resta
   if (late_err != ESP_OK) return late_err;
   started_policy_driver_generation_.store(
       wifi_driver_generation.load(std::memory_order_acquire), std::memory_order_relaxed);
-  if (!radio_restart_required && !vht_restart) return ESP_OK;
+  if (!radio_restart_required && !sounding_restart) return ESP_OK;
   const esp_err_t restart_err = restart_for_late_policy_();
-  // For an optional VHT change, a successful disconnect followed by a
+  // For an optional sounding change, a successful disconnect followed by a
   // scheduled retry also leaves us waiting for a fresh association.
   station_restarted = restart_err == ESP_OK || (!radio_restart_required && late_policy_reconnect_due_us_ != 0U);
   return restart_err;
@@ -452,12 +460,12 @@ esp_err_t WiFiLifecycleManager::restart_for_late_policy_() {
   if (disconnect_err != ESP_OK && disconnect_err != ESP_ERR_WIFI_NOT_CONNECT) {
     return disconnect_err;
   }
-  if (vht_renegotiation_pending_) {
-    vht_restart_generation_ = station_generation_.load();
+  if (sounding_renegotiation_pending_) {
+    sounding_restart_generation_ = station_generation_.load();
     can_reuse_ip_ = false;
     retained_ip_pending_ = false;
   }
-  vht_renegotiation_pending_ = false;
+  sounding_renegotiation_pending_ = false;
   late_policy_reconnect_armed_ = true;
   late_policy_reconnect_delay_us_ = LATE_POLICY_RECONNECT_INITIAL_DELAY_US;
   late_policy_reconnect_due_us_ = 0U;
@@ -480,7 +488,7 @@ void WiFiLifecycleManager::schedule_late_policy_reconnect_() {
 }
 
 void WiFiLifecycleManager::disarm_late_policy_reconnect_() {
-  vht_restart_generation_.reset();
+  sounding_restart_generation_.reset();
   late_policy_reconnect_armed_ = false;
   late_policy_leave_pending_ = false;
   late_policy_reconnect_delay_us_ = 0U;
@@ -523,7 +531,18 @@ esp_err_t WiFiLifecycleManager::init() {
   if (station_tx_rate_err_ != ESP_OK) return station_tx_rate_err_;
 
   ESPECTRE_LOGI(WIFI_LIFECYCLE_TAG, "Wi-Fi CSI lifecycle ready");
-  log_csi_runtime_state(WIFI_LIFECYCLE_TAG, band_policy_);
+  WifiBandPolicy active_policy = band_policy_;
+#if ESPECTRE_WIFI_DUAL_BAND
+  // The station owner can switch bands without replacing the driver or
+  // registering these handlers again. Choose the getters for the live mode.
+  wifi_band_mode_t mode{};
+  if (esp_wifi_get_band_mode(&mode) == ESP_OK) {
+    if (mode == WIFI_BAND_MODE_AUTO) active_policy = WifiBandPolicy::AUTO;
+    if (mode == WIFI_BAND_MODE_2G_ONLY) active_policy = WifiBandPolicy::BAND_2G;
+    if (mode == WIFI_BAND_MODE_5G_ONLY) active_policy = WifiBandPolicy::BAND_5G;
+  }
+#endif
+  log_csi_runtime_state(WIFI_LIFECYCLE_TAG, active_policy);
   ready_ = true;
 
   return ESP_OK;
@@ -615,7 +634,7 @@ esp_err_t WiFiLifecycleManager::register_handlers(wifi_connected_callback_t conn
     return err;
   }
 
-#if ESPECTRE_WIFI_DUAL_BAND
+#if ESPECTRE_WIFI_HAS_BEAMFORMEE
   // The stop handler is the last registration. Its lifetime also scopes
   // the connection hook when several users share this station.
   station_policy::users.fetch_add(1U, std::memory_order_relaxed);
@@ -634,7 +653,7 @@ esp_err_t WiFiLifecycleManager::register_handlers(wifi_connected_callback_t conn
   const bool has_current_station =
       station != nullptr && esp_netif_get_ip_info(station, &current_ip) == ESP_OK &&
       current_ip.ip.addr != 0U && esp_wifi_sta_get_ap_info(&current_ap) == ESP_OK;
-  if (!has_current_station) vht_renegotiation_pending_ = false;
+  if (!has_current_station) sounding_renegotiation_pending_ = false;
   bool restore_current_station = has_current_station;
   if (has_current_station && !started_policy_attempted_.load(std::memory_order_relaxed)) {
     bool station_restarted = false;
@@ -674,7 +693,7 @@ void WiFiLifecycleManager::unregister_handlers() {
   }
 
   if (stopped_instance_) {
-#if ESPECTRE_WIFI_DUAL_BAND
+#if ESPECTRE_WIFI_HAS_BEAMFORMEE
     station_policy::users.fetch_sub(1U, std::memory_order_relaxed);
 #endif
     esp_event_handler_instance_unregister(WIFI_EVENT, WIFI_EVENT_STA_STOP, stopped_instance_);
@@ -738,19 +757,19 @@ esp_err_t WiFiLifecycleManager::process_pending_events() {
       }
       continue;
     }
-    // A VHT restart can precede the first loop turn. Neither an old GOT_IP
+    // A sounding policy restart can precede the first loop turn. Neither an old GOT_IP
     // nor the restart's own disconnect proves that the station has rejoined.
-    if (event.type == PendingWifiEventType::CONNECTED && vht_restart_generation_) {
+    if (event.type == PendingWifiEventType::CONNECTED && sounding_restart_generation_) {
       // Compare in event order, including across generation wrap. A later
       // roam can retain this IP without sending another GOT_IP.
-      const uint32_t elapsed = event.generation - *vht_restart_generation_;
+      const uint32_t elapsed = event.generation - *sounding_restart_generation_;
       if (!event.associated || elapsed == 0U || elapsed > UINT32_MAX / 2U) continue;
     }
     // IP events already queued when we restart still belong to the old
     // association. A failed connect also leaves them queued across loop turns.
     if (event.generation != processed_generation_) {
       restarted_in_batch = false;
-      vht_renegotiation_pending_ = false;
+      sounding_renegotiation_pending_ = false;
       // A surviving IP event carries the station transition even if the
       // queue discarded it. Losing duplicate IP events must not stop capture.
       if (event.type == PendingWifiEventType::CONNECTED) {
@@ -872,10 +891,10 @@ esp_err_t WiFiLifecycleManager::handle_connected_(const esp_netif_ip_info_t &ip_
     const esp_err_t late_err = apply_missed_started_policy_(station_restarted);
     if (late_err != ESP_OK) return late_err;
     if (station_restarted) return ESP_OK;
-#if ESPECTRE_WIFI_DUAL_BAND
+#if ESPECTRE_WIFI_HAS_BEAMFORMEE
   } else if (!late_policy_reconnect_armed_ &&
              started_policy_err_.load(std::memory_order_relaxed) == ESP_OK &&
-             update_vht_mu_policy_(vht_renegotiation_pending_)) {
+             update_station_sounding_(sounding_renegotiation_pending_)) {
     // At most one restart per association, even if a driver ignores a bit.
     return restart_for_late_policy_();
 #endif

@@ -25,6 +25,7 @@
 #include "core/csi_types.h"
 #include "runtime/direct_http_service.h"
 #include "runtime/pending_event.h"
+#include "runtime/sensing_loop_budget.h"
 
 // HTTP request details are private to the implementation. Keep the services
 // facade usable without the HTTP server component when Direct is disabled.
@@ -44,6 +45,9 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
  public:
   EspIdfDirectHttpService();
   ~EspIdfDirectHttpService() override;
+
+  /** Share the owner task's sensing budget for diagnostics reads. Set before setup and keep alive through shutdown. */
+  void set_loop_budget(SensingLoopBudget &budget) { loop_budget_ = &budget; }
 
   bool setup(const DirectHttpServiceConfig &config,
              RequestHandler request_handler,
@@ -68,6 +72,7 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
   RawCsiSessionDiagnostics raw_diagnostics() const override;
 
  private:
+  SensingLoopBudget *loop_budget_{nullptr};
   struct OutboundEvent {
     std::string payload;
     std::string event_name;
@@ -100,13 +105,10 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
     bool sent{false};
   };
 
-  // Capture delivers normalized 64-subcarrier records to the raw queue.
-  static constexpr size_t kRawSlotPayloadBytes = HT20_CSI_LEN;
-  static_assert(kRawSlotPayloadBytes <= RAW_CSI_MAX_PAYLOAD_BYTES);
+  static_assert(HT20_CSI_LEN_DOUBLE <= RAW_CSI_MAX_PAYLOAD_BYTES);
 
   struct RawSampleSlot {
     RawCsiPacketView metadata{};
-    std::array<int8_t, kRawSlotPayloadBytes> csi{};
     uint64_t stream_sequence{0U};
   };
 
@@ -127,6 +129,7 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
   };
 
   struct PendingRawOpen {
+    uint8_t record_version{RAW_CSI_RECORD_VERSION_V8};
 #if CONFIG_ESPECTRE_RAW_USB_SERIAL_JTAG
     bool usb{false};
 #endif
@@ -175,7 +178,6 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
   void dispatch_pending_callbacks_();
   void shutdown_(bool dispatch_callbacks);
   void worker_loop_();
-  bool pop_raw_sample_(RawSampleSlot *sample);
   void reset_raw_session_locked_();
   void notify_client_count_(size_t count);
   void notify_worker_();
@@ -218,17 +220,22 @@ class EspIdfDirectHttpService final : public IDirectHttpService {
   [[maybe_unused]] std::atomic<TaskHandle_t> raw_worker_task_{nullptr};
   std::atomic<uint32_t> raw_worker_notifications_active_{0U};
 
-  static constexpr size_t kRawEncodedFrameMaximumSize =
-      sizeof(RawCsiHttpFramePrefix) + sizeof(RawCsiRecordHeaderV8) + kRawSlotPayloadBytes;
   std::atomic<bool> raw_session_active_{false};
   std::atomic<uint32_t> raw_producer_active_{0U};
   struct RawBuffers {
+    explicit RawBuffers(uint8_t version);
+    const uint8_t record_version;
+    const size_t slot_bytes;
+    const size_t header_bytes;
+    // Contiguous queue payloads and batch workspace, sized once per session.
+    // Neither the producer nor the worker allocates storage per packet.
+    std::unique_ptr<uint8_t[]> storage;
+    uint8_t *send{nullptr};
 #if CONFIG_ESPECTRE_RAW_USB_SERIAL_JTAG
     bool owns_usb_driver{false};
     int64_t next_control_probe_us{0};
 #endif
     std::array<RawSampleSlot, ESPECTRE_RAW_CSI_QUEUE_DEPTH> samples{};
-    std::array<uint8_t, ESPECTRE_RAW_CSI_BATCH_RECORDS * kRawEncodedFrameMaximumSize> send{};
   };
   std::unique_ptr<RawBuffers> raw_buffers_;
   std::atomic<uint64_t> raw_sample_head_{0U};

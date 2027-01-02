@@ -17,6 +17,7 @@
 #include "detector_types.h"
 #include "detector_limits.h"
 #include "filters.h"
+#include "csi_types.h"
 #include "utils.h"
 
 namespace espectre {
@@ -80,8 +81,30 @@ public:
                                 uint8_t num_subcarriers = 0,
                                 int8_t rssi_dbm = INT8_MIN);
 
+    /**
+     * Share the next packet's amplitudes with another consumer. Call after
+     * set_packet_timestamp_us() and keep the output alive through process_packet().
+     * Only the default HT20 band provides a usable frame. A timestamp change,
+     * reset, or another request cancels an outstanding request.
+     */
+    void request_packet_amplitudes(PacketAmplitudes &out) {
+        out.energy = 0;
+        amplitude_output_ = &out;
+    }
+
+#if CONFIG_ESPECTRE_HT40_PAIRS_2G || CONFIG_ESPECTRE_HT40_PAIRS_5G
+    /**
+     * Supply exact adjacent-tone sums for the next normalized HT40 packet.
+     * Call after set_packet_timestamp_us(). Keep the 64 centered, interleaved
+     * pairs of signed I/Q sums alive through process_packet(), which still
+     * receives the rounded 8-bit view. Pass nullptr to cancel the request.
+     */
+    void set_ht40_sums(const int16_t *sums) { ht40_sums_ = sums; }
+#endif
+
     /** Supply the monotonic arrival timestamp consumed by time-binned features. */
     void set_packet_timestamp_us(uint64_t timestamp_us) {
+        clear_packet_requests_();
         packet_timestamp_us_ = timestamp_us;
         has_packet_timestamp_ = true;
     }
@@ -311,6 +334,24 @@ protected:
     /** Add the spatial turbulence of one amplitude frame to the ring. */
     void process_amplitudes(const float* amplitudes, uint8_t count);
 
+    /** Consume the optional output request before processing this packet. */
+    PacketAmplitudes *take_amplitude_request_(size_t length, const uint8_t *tones, uint8_t count);
+
+    /** Consume the optional HT40 input even when the packet is rejected. */
+    const int16_t *take_ht40_sums_(size_t length) {
+#if CONFIG_ESPECTRE_HT40_PAIRS_2G || CONFIG_ESPECTRE_HT40_PAIRS_5G
+        const auto *sums = ht40_sums_;
+        ht40_sums_ = nullptr;
+        return length == HT20_CSI_LEN ? sums : nullptr;
+#else
+        (void) length;
+        return nullptr;
+#endif
+    }
+
+    /** Convert the default active tones once for both motion and presence. */
+    static void prepare_shared_amplitudes_(PacketAmplitudes &out);
+
     /** Timestamp set by set_packet_timestamp_us() for this packet, or `fallback`. */
     uint64_t packet_timestamp_us_or(uint64_t fallback) const {
         return has_packet_timestamp_ ? packet_timestamp_us_ : fallback;
@@ -379,7 +420,19 @@ protected:
     hampel_filter_state_t hampel_state_;
     /** Low-pass filter applied before the ring. */
     lowpass_filter_state_t lowpass_state_;
-    
+
+private:
+    void clear_packet_requests_() {
+        amplitude_output_ = nullptr;
+#if CONFIG_ESPECTRE_HT40_PAIRS_2G || CONFIG_ESPECTRE_HT40_PAIRS_5G
+        ht40_sums_ = nullptr;
+#endif
+    }
+
+    PacketAmplitudes *amplitude_output_{nullptr};
+#if CONFIG_ESPECTRE_HT40_PAIRS_2G || CONFIG_ESPECTRE_HT40_PAIRS_5G
+    const int16_t *ht40_sums_{nullptr};
+#endif
 };
 
 }  // namespace espectre

@@ -1,7 +1,7 @@
 /*
  * ESPectre - Wi-Fi Lifecycle Manager
  *
- * Controls STA lifecycle and HT20 CSI compatibility for sensing runtimes.
+ * Controls the station lifecycle, protocols, and bandwidth for CSI sensing.
  *
  * Author: Francesco Pace <francesco.pace@gmail.com>
  * SPDX-License-Identifier: GPL-3.0-only
@@ -202,9 +202,9 @@ class WiFiLifecycleManager {
   bool late_policy_leave_pending_{false};
   // A station flag already saved by the driver may not have been negotiated
   // if the late policy failed before disconnecting. Retain it across retries.
-  bool vht_renegotiation_pending_{false};
-  // Only a new association can negotiate the updated VHT capabilities.
-  std::optional<uint32_t> vht_restart_generation_;
+  bool sounding_renegotiation_pending_{false};
+  // Only a new association can negotiate the updated sounding capabilities.
+  std::optional<uint32_t> sounding_restart_generation_;
   uint64_t late_policy_reconnect_delay_us_{0U};
   uint64_t late_policy_reconnect_due_us_{0U};
   bool ready_{false};

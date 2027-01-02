@@ -103,6 +103,8 @@ enum class EspectreDirectMethod : uint8_t {
   SET_TRAFFIC_GENERATOR_TARGET_MAC,
   /** The `csi_sample_spacing` field of `update_sensing`. */
   SET_CSI_SAMPLE_SPACING,
+  /** Change the running station policy with `set_wifi_band`. */
+  SET_WIFI_BAND,
   /** Number of values; not a capability. */
   COUNT,
 };
@@ -133,6 +135,8 @@ enum class EspectreEvent : uint8_t {
   CONFIG,
   /** `fault`. */
   FAULT,
+  /** Optional experimental `presence` telemetry. */
+  PRESENCE,
   /** Number of values; not an event. */
   COUNT,
 };
@@ -233,8 +237,8 @@ struct EspectreCapabilityProfile {
   std::array<bool, static_cast<size_t>(EspectreDirectMethod::COUNT)> methods{};
   /** Readable sections, indexed by `EspectreConfigSection`. All off by default. */
   std::array<bool, static_cast<size_t>(EspectreConfigSection::COUNT)> config_sections{};
-  /** Published event families, indexed by `EspectreEvent`. All on by default. */
-  std::array<bool, static_cast<size_t>(EspectreEvent::COUNT)> events{{true, true, true, true, true}};
+  /** Published event families, indexed by `EspectreEvent`. Presence is opt-in. */
+  std::array<bool, static_cast<size_t>(EspectreEvent::COUNT)> events{{true, true, true, true, true, false}};
   /** Optional frontend-owned catalog, shared with its transport parsers. */
   const EspectreProtocolExtension *extension{nullptr};
   /**
@@ -290,6 +294,8 @@ struct EspectreCommandProfile : EspectreCapabilityProfile {
    * effective runtime limit, or a smaller limit required by the frontend.
    */
   uint8_t motion_hits_max{RUNTIME_MOTION_HITS_MAX};
+  /** Local Wi-Fi band recovery deadline in seconds. Zero means no automatic rollback. */
+  uint32_t band_rollback_seconds{0U};
 
   /** Resolve an unspecified (zero) limit to the SDK default of 20. */
   uint8_t motion_hits_limit() const {
@@ -478,6 +484,8 @@ struct EspectreCommand {
    * parse_espectre_command_request(); its validator may normalize them.
    */
   std::string extension_parameters;
+  /** Temporary `set_wifi_band` policy: `auto`, `2g`, or `5g`. */
+  std::string band_policy;
 };
 
 /**
@@ -589,6 +597,14 @@ std::string espectre_motion_payload(const EspectreDeviceConfig &config,
                                     uint32_t uptime_s,
                                     const char *frontend);
 /**
+ * Non-retained experimental occupancy event. Unknown evaluations carry null
+ * state and score. An early ON can carry a null score and warmup_s while the
+ * signal window fills. Only positive verdicts with amplitude evidence can
+ * include an oscillation sample, its filtered counterpart, or anonymous
+ * candidate frequencies. They do not identify or count people.
+ */
+std::string espectre_presence_payload(const RuntimeSnapshot &snapshot, uint32_t timestamp_ms);
+/**
  * Health counters plus optional rate and link diagnostics.
  *
  * `diagnostics` carries CSI and link rates from `RuntimeDiagnosticsSampler`.
@@ -621,7 +637,7 @@ std::string espectre_command_request_payload(const std::string &command_id,
 std::string espectre_fault_payload(const EspectreDeviceConfig &config,
                                    const char *message,
                                    uint32_t timestamp_ms);
-/** One sample of every canonical message, for protocol inspection and conformance tests. */
+/** Samples of the shared baseline messages for protocol inspection and conformance tests. */
 std::string espectre_message_catalog_payload(const EspectreProtocolExtension *extension = nullptr);
 /** @} */
 

@@ -121,6 +121,7 @@ bool RuntimeFrontendController::setup(IRuntimeListener *listener) {
     return false;
   }
   listener_ = listener;
+  if (loop_budget_) backend->set_loop_budget(*loop_budget_);
   runtime_.reset(backend);
   runtime_->set_listener(this);
   runtime_->set_services_armed(services_armed_);
@@ -387,7 +388,11 @@ bool RuntimeFrontendController::set_csi_sample_spacing(TemporalCsiSpacing spacin
     return false;
   }
   if (!staged_for_next_setup) config_.csi_sample_spacing = spacing;
-  if (runtime_) active_config_.csi_sample_spacing = spacing;
+  if (runtime_) {
+    active_config_.csi_sample_spacing = spacing;
+    // A spacing change starts a new presence window immediately.
+    cache_snapshot_(runtime_->get_snapshot());
+  }
   apply_deferred_shutdown_();
   return true;
 }

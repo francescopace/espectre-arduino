@@ -22,7 +22,7 @@
 
 namespace espectre {
 
-/** Bands the Wi-Fi station may associate on. The PHY stays at 20 MHz. */
+/** Bands the Wi-Fi station may associate on. Bandwidth is set separately at build time. */
 enum class WifiBandPolicy : uint8_t {
   /** Restrict association to 2.4 GHz. */
   BAND_2G = 0,
@@ -53,13 +53,13 @@ enum class WifiBandPolicy : uint8_t {
  */
 struct RuntimeConfig {
   /**
-   * Band available to the station while the runtime keeps the PHY at HT20.
+   * Bands available to the station.
    *
    * The default, `AUTO`, uses every band the radio has, which means 2.4 GHz on
    * single-band targets. `BAND_5G` requires dual-band silicon.
    */
   WifiBandPolicy wifi_band_policy{WifiBandPolicy::AUTO};
-  /** Build-time CSI profile; AUTO resolves from chip, band, and the active traffic source. No runtime setter. */
+  /** Capture policy fixed at setup. AUTO depends on the chip, band, HT40 build options, and traffic source. */
   CsiCapturePolicy csi_capture_policy{CsiCapturePolicy::AUTO};
   /** Detection profile to run. The default `threshold` follows it. */
   DetectionAlgorithm detection_algorithm{DetectionAlgorithm::LIGHTWEIGHT};
@@ -188,6 +188,16 @@ struct RuntimeConfig {
    * to allow the full 1..255 range, or choose any limit in that range.
    */
   uint8_t motion_hits_max{RUNTIME_MOTION_HITS_MAX};
+  /**
+   * Request experimental occupancy detection on ESP32-C5 at any supported CSI rate.
+   * Other targets and builds without the detector ignore the request.
+   * The Arduino library requires ESPECTRE_RUNTIME_PRESENCE=1 at build time.
+   * Native requests it even without a client.
+   * It shares motion amplitudes and evaluation results. Each half-second
+   * bin needs at least ten admitted packets for the window to advance.
+   * This setting does not affect motion calibration or stored settings.
+   */
+  bool experimental_presence{false};
 };
 
 }  // namespace espectre

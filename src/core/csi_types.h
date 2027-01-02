@@ -13,6 +13,10 @@
 #include <array>
 #include <cstdint>
 
+#if defined(ESP_PLATFORM) && __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+
 namespace espectre {
 
 /**
@@ -60,6 +64,12 @@ constexpr SelectedSubcarriers make_default_subcarriers() {
   }
   return subcarriers;
 }
+/** Optional output from motion processing for a second consumer of the same packet. */
+struct PacketAmplitudes {
+  float tones[HT20_NUM_SUBCARRIERS];  ///< Magnitudes on the 56 active tones. Ignore DC and guard bins.
+  float neighborhoods[HT20_SELECTED_BAND_SIZE];  ///< Five-tone means in default subcarrier order.
+  float energy;  ///< Sum of squared active magnitudes. Zero means no usable frame.
+};
 /** @} */
 
 }  // namespace espectre

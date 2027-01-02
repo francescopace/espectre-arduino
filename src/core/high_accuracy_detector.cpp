@@ -237,6 +237,8 @@ void HighAccuracyDetector::process_packet(const int8_t* csi_data, size_t csi_len
                                 const uint8_t* selected_subcarriers,
                                 uint8_t num_subcarriers,
                                 int8_t rssi_dbm) {
+    auto *shared = take_amplitude_request_(csi_len, selected_subcarriers, num_subcarriers);
+    const auto *sums = take_ht40_sums_(csi_len);
     if (csi_data == nullptr) {
         ESPECTRE_LOGE(TAG, "process_packet: null CSI data");
         return;
@@ -250,23 +252,35 @@ void HighAccuracyDetector::process_packet(const int8_t* csi_data, size_t csi_len
         resolved_count = HT20_SELECTED_BAND_SIZE;
     }
 
-    float local_packet_values[HT20_NUM_SUBCARRIERS]{};
-    float* packet_values = feature_scratch_ != nullptr
-        ? feature_scratch_ : local_packet_values;
-    const uint8_t packet_value_count = fill_packet_subcarrier_energies(
-        csi_data, csi_len, packet_values, HT20_NUM_SUBCARRIERS);
+    float local_packet_values[HT20_NUM_SUBCARRIERS];
+    float* packet_values = shared ? shared->tones :
+        (feature_scratch_ ? feature_scratch_ : local_packet_values);
+    const uint8_t packet_value_count = detail::fill_detector_energies(
+        csi_data, csi_len, sums, packet_values);
 
     if (uses_shape_trajectory_tracker_) {
         const uint64_t fallback_timestamp =
             static_cast<uint64_t>(get_total_packets()) * 10000U;
-        shape_trajectory_tracker_.process_packet(
-            csi_data, csi_len, packet_timestamp_us_or(fallback_timestamp),
-            packet_values, packet_value_count);
+        const auto timestamp = packet_timestamp_us_or(fallback_timestamp);
+#if CONFIG_ESPECTRE_HT40_PAIRS_2G || CONFIG_ESPECTRE_HT40_PAIRS_5G
+        if (sums) {
+            shape_trajectory_tracker_.process_ht40_packet(sums, timestamp, packet_values);
+        } else
+#endif
+        {
+            shape_trajectory_tracker_.process_packet(
+                csi_data, csi_len, timestamp, packet_values, packet_value_count);
+        }
     }
 
-    detail::required_energies_to_amplitudes<TURB_IQR_AGGREGATION_WIDTH>(
-        packet_values, packet_value_count, resolved_subcarriers, resolved_count,
-        uses_aggregated_turbulence_);
+    const bool need_averages = uses_aggregated_turbulence_ || shared;
+    if (shared) {
+        prepare_shared_amplitudes_(*shared);
+    } else {
+        detail::required_energies_to_amplitudes<TURB_IQR_AGGREGATION_WIDTH>(
+            packet_values, packet_value_count, resolved_subcarriers, resolved_count,
+            need_averages);
+    }
 
     float amplitudes[HT20_SELECTED_BAND_SIZE]{};
     const uint8_t amplitude_count = select_subcarrier_amplitudes(
@@ -274,20 +288,23 @@ void HighAccuracyDetector::process_packet(const int8_t* csi_data, size_t csi_len
         resolved_count, amplitudes, HT20_SELECTED_BAND_SIZE);
     const MeanVariance amplitude_stats =
         calculate_mean_variance_two_pass(amplitudes, amplitude_count);
-    add_turbulence_to_buffer(apply_cv_normalization(
-        std::sqrt(amplitude_stats.variance), amplitude_stats.mean));
+    const float direct = apply_cv_normalization(
+        std::sqrt(amplitude_stats.variance), amplitude_stats.mean);
+    add_turbulence_to_buffer(direct);
 
-    if (uses_aggregated_turbulence_) {
-        float aggregated_amplitudes[HT20_SELECTED_BAND_SIZE]{};
+    if (need_averages) {
+        float local_averages[HT20_SELECTED_BAND_SIZE];
+        float *aggregated_amplitudes = shared ? shared->neighborhoods : local_averages;
         const uint8_t aggregated_count =
             select_adjacent_aggregated_subcarrier_amplitudes(
                 packet_values, packet_value_count,
                 resolved_subcarriers, resolved_count,
                 TURB_IQR_AGGREGATION_WIDTH, aggregated_amplitudes,
                 HT20_SELECTED_BAND_SIZE);
-        add_aggregated_turbulence_(
-            calculate_spatial_turbulence_from_amplitudes(
+        if (uses_aggregated_turbulence_) {
+            add_aggregated_turbulence_(calculate_spatial_turbulence_from_amplitudes(
                 aggregated_amplitudes, aggregated_count));
+        }
     }
 
     if (!uses_l1_tracker_) {
