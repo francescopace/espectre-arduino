@@ -308,6 +308,9 @@ esp_err_t StandaloneWifiService::configure_station_() {
     }
   } else if (sta_cfg.sta.channel != 0U) {
     ESPECTRE_LOGI(TAG, "Wi-Fi channel hint enabled: channel=%u", static_cast<unsigned>(sta_cfg.sta.channel));
+  } else if (config_.fast_scan_until_ip && has_text(config_.ssid)) {
+    sta_cfg.sta.scan_method = WIFI_FAST_SCAN;
+    ESPECTRE_LOGI(TAG, "Wi-Fi fast scan enabled until address acquisition");
   } else {
     ESPECTRE_LOGI(TAG, "Wi-Fi full scan enabled: selecting strongest matching AP");
   }
@@ -315,6 +318,8 @@ esp_err_t StandaloneWifiService::configure_station_() {
   const esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
   if (err != ESP_OK) {
     ESPECTRE_LOGE(TAG, "esp_wifi_set_config failed: %s", esp_err_to_name(err));
+  } else {
+    refresh_on_connect_ = false;
   }
   return err;
 }
@@ -449,6 +454,13 @@ esp_err_t StandaloneWifiService::start_pending_scan_() {
   return esp_wifi_scan_start(&scan, false);
 }
 
+void StandaloneWifiService::set_reconnect_bssid_(const char *bssid, uint8_t channel) {
+  config_.bssid = bssid;
+  config_.channel = channel;
+  config_.fast_scan_until_ip = false;
+  refresh_on_connect_ = true;
+}
+
 esp_err_t StandaloneWifiService::update_station_config(const StandaloneWifiConfig &config) {
   if (!setup_complete_) {
     ESPECTRE_LOGE(TAG, "Cannot update Wi-Fi station config before setup");
@@ -480,6 +492,7 @@ esp_err_t StandaloneWifiService::update_station_config(const StandaloneWifiConfi
   const bool station_connection_active =
       wifi_connect_requested_ || cached_ip_info_.ip.addr != 0U;
   config_ = config;
+  refresh_on_connect_ = false;
   station_update_connect_failed_ = false;
   roaming_ = false;
   retained_ip_pending_ = false;
@@ -616,6 +629,7 @@ void StandaloneWifiService::shutdown() {
     station_netif_ = nullptr;
   }
   setup_complete_ = false;
+  refresh_on_connect_ = false;
   station_update_connect_failed_ = false;
   station_update_result_.reset();
   deferred_station_update_ = false;
@@ -738,6 +752,7 @@ void StandaloneWifiService::maybe_restore_retained_ip_() {
 }
 
 void StandaloneWifiService::handle_lifecycle_connected_(const esp_netif_ip_info_t &ip_info) {
+  if (ip_info.ip.addr == 0U) return;
   // A retry can recover a failed connect, but cannot repair rejected settings.
   if (station_update_connect_failed_) {
     station_update_connect_failed_ = false;
@@ -748,6 +763,13 @@ void StandaloneWifiService::handle_lifecycle_connected_(const esp_netif_ip_info_
       cached_ip_info_.netmask.addr == ip_info.netmask.addr &&
       cached_ip_info_.gw.addr == ip_info.gw.addr;
   cached_ip_info_ = ip_info;
+  if (config_.fast_scan_until_ip && !station_reconfigure_pending_ && !deferred_station_update_ &&
+      station_update_result_.value_or(ESP_OK) == ESP_OK) {
+    config_.fast_scan_until_ip = false;
+    // Applying a scan policy to a live station can disconnect the newly
+    // provisioned network. Wait for the next explicit connection instead.
+    refresh_on_connect_ = true;
+  }
   roaming_ = false;
   retained_ip_pending_ = false;
   deferred_connect_fallback_pending_ = false;
@@ -835,6 +857,15 @@ void StandaloneWifiService::maybe_run_deferred_connect_fallback_() {
 }
 
 esp_err_t StandaloneWifiService::connect_station_() {
+  if (refresh_on_connect_) {
+    const esp_err_t config_err = configure_station_();
+    if (config_err != ESP_OK && has_text(config_.bssid)) {
+      // Do not reconnect to an arbitrary AP if applying a saved pin failed.
+      wifi_connect_requested_ = false;
+      reconnect_deadline_us_ = monotonic_now_us() + RECONNECT_DELAY_US;
+      return config_err;
+    }
+  }
   wifi_connect_requested_ = true;
   reconnect_deadline_us_ = 0U;
   const esp_err_t err = esp_wifi_connect();

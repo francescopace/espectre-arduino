@@ -71,7 +71,8 @@ const char *wifi_provisioning_apply_state_name(WifiProvisioningApplyState state)
  * StandaloneWifiService, and saved as the station configuration only after
  * the station associates and obtains an address. A candidate that does not
  * connect within `WifiProvisioningDefaults::candidate_timeout_ms` is rolled
- * back to the last-known-good settings. A candidate interrupted by a reboot
+ * back to the last-known-good settings, subject to the optional initial
+ * address grace period. A candidate interrupted by a reboot
  * resumes verification at the next load_or_set_defaults().
  *
  * @par Threading
@@ -85,6 +86,17 @@ class WifiProvisioningService {
 
   /** Bind the service to the station it configures. Not owned; it must outlive this service. */
   explicit WifiProvisioningService(StandaloneWifiService *wifi_manager);
+
+  /**
+   * Configure first-time serial setup when no previous network exists.
+   * Both options are off by default. They do not affect network changes,
+   * BSSID selection, or rollback.
+   *
+   * @param fast_scan Try the first matching AP on every attempt until IPv4 is acquired.
+   * @param ipv4_grace_ms Extra time after the candidate deadline, granted once
+   *        only if the station is already associated with the requested SSID.
+   */
+  void set_initial_provisioning_policy(bool fast_scan, uint32_t ipv4_grace_ms);
 
   /** Called whenever the configuration, apply state, or scan results change. */
   void set_change_callback(ChangeCallback callback);
@@ -179,6 +191,7 @@ class WifiProvisioningService {
   const std::string &scan_message() const { return scan_message_; }
 
  private:
+  bool is_initial_setup_() const;
   bool apply_config_live_(const StoredWifiConfig &config, std::string *message);
   bool begin_candidate_apply_(StoredWifiConfig candidate, std::string *message);
   bool handle_connected_();
@@ -186,7 +199,7 @@ class WifiProvisioningService {
   void finish_rollback_();
   void set_apply_state_(WifiProvisioningApplyState state, const char *message);
   void resume_reconfigure_();
-  void refresh_cached_strings_();
+  StandaloneWifiConfig prepare_station_config_(const StoredWifiConfig &config);
   void notify_changed_();
 
   StandaloneWifiService *wifi_manager_;
@@ -212,6 +225,9 @@ class WifiProvisioningService {
   bool reconfigure_active_{false};
   bool scan_active_{false};
   uint32_t apply_started_ms_{0U};
+  bool initial_fast_scan_{false};
+  uint32_t initial_ipv4_grace_ms_{0U};
+  bool ipv4_grace_active_{false};
 };
 
 }  // namespace espectre

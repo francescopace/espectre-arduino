@@ -60,7 +60,7 @@ struct StandaloneWifiConfig {
   /**
    * Optional access point to pin, as `AA:BB:CC:DD:EE:FF`.
    *
-   * Empty lets the driver pick the strongest access point with this SSID.
+   * Empty selects the strongest matching access point by default.
    */
   const char *bssid{""};
   /** Optional channel hint; `WIFI_CHANNEL_AUTO` (0) scans every allowed channel. */
@@ -77,6 +77,11 @@ struct StandaloneWifiConfig {
   bool manage_csi_lifecycle{false};
   /** Band the station may use. Fixed for the life of one setup(). */
   WifiBandPolicy band_policy{WifiBandPolicy::BAND_2G};
+  /**
+   * With automatic AP and channel selection, stop at the first matching AP
+   * on each attempt until IPv4 is acquired. Later reconnects scan all channels.
+   */
+  bool fast_scan_until_ip{false};
 };
 
 /** Station state reported by StandaloneWifiService::get_info(). */
@@ -203,8 +208,11 @@ class StandaloneWifiService {
   };
 
   friend struct StandaloneWifiServiceTestAccess;
+  friend class WifiProvisioningService;
   static void wifi_event_handler_(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data);
 
+  // The provisioner has validated and saved a pin for the current association.
+  void set_reconnect_bssid_(const char *bssid, uint8_t channel);
   esp_err_t configure_station_();
   esp_err_t apply_station_config_and_connect_();
   esp_err_t stop_wifi_for_driver_reconfigure_();
@@ -249,6 +257,7 @@ class StandaloneWifiService {
   bool deferred_station_connection_was_active_{false};
   bool deferred_scan_{false};
   bool station_update_connect_failed_{false};
+  bool refresh_on_connect_{false};
   std::optional<esp_err_t> station_update_result_;
   std::function<bool()> radio_work_ready_callback_{};
   uint64_t deferred_connect_fallback_deadline_us_{0U};
